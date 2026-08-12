@@ -1,4 +1,4 @@
-export type TimelinePhase = "build" | "layout" | "paint" | "raster";
+export type TimelinePhase = "build" | "layout" | "paint" | "raster" | "database";
 
 export type TimelineEvent = {
   id: string;
@@ -10,6 +10,7 @@ export type TimelineEvent = {
   threadRole?: TimelineThreadRole;
   startUs?: number;
   endUs?: number;
+  async?: boolean;
   children?: TimelineEvent[];
 };
 
@@ -24,7 +25,32 @@ export type TimelineIndex = {
     threadRole: TimelineThreadRole;
     startUs: number;
     endUs: number;
+    async?: boolean;
   }>;
+};
+
+export type DbTimelineQuerySummary = {
+  name: string;
+  count: number;
+  jankEventCount: number;
+  jankFrameCount: number;
+  p95Ms: number;
+  maxMs: number;
+};
+
+export type DbTimelineSummary = {
+  eventCount: number;
+  jankEventCount: number;
+  jankFrameCount: number;
+  p95Ms: number;
+  maxMs: number;
+  queries: DbTimelineQuerySummary[];
+};
+
+export type TimelineFrameWindow = {
+  frameNumber: number;
+  startUs: number;
+  endUs: number;
 };
 
 export type SourceFile = {
@@ -39,7 +65,7 @@ export type SourceMatch = {
   snippet: string;
 };
 
-export type TimelineEventOrigin = "app" | "framework" | "engine";
+export type TimelineEventOrigin = "app" | "framework" | "engine" | "database";
 
 export type CpuHotspot = {
   name: string;
@@ -64,6 +90,7 @@ type TimelineSpan = {
   startUs: number;
   endUs: number;
   selfUs: number;
+  async?: boolean;
   parent?: TimelineSpan;
   children: TimelineSpan[];
 };
@@ -145,8 +172,13 @@ function escapeRegExp(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+export function isDbTimelineEvent(name: string) {
+  return /^DB:\s/i.test(name.trim());
+}
+
 export function timelineEventOrigin(name: string): TimelineEventOrigin {
   const normalizedName = name.trim();
+  if (isDbTimelineEvent(normalizedName)) return "database";
   // "Build Instance of 'X' (sync)" 형식은 감싼 이벤트 이름이 아니라 내부 위젯 클래스 X 기준으로 분류한다.
   const subjectName = normalizedName.match(/^Build Instance of '([^']+)'/)?.[1] ?? normalizedName;
   if (engineEventPattern.test(subjectName) || engineDetailPattern.test(subjectName)) {
@@ -159,10 +191,12 @@ export function timelineEventOrigin(name: string): TimelineEventOrigin {
 }
 
 export function isSystemTimelineEvent(name: string) {
-  return timelineEventOrigin(name) !== "app";
+  const origin = timelineEventOrigin(name);
+  return origin === "framework" || origin === "engine";
 }
 
 export function inferTimelinePhase(name: string, inherited: TimelinePhase = "build"): TimelinePhase {
+  if (isDbTimelineEvent(name)) return "database";
   if (/raster|gpu|compositor|renderpass|surfaceframe|encodecommands/i.test(name)) return "raster";
   if (/layout|intrinsic/i.test(name)) return "layout";
   if (/paint/i.test(name)) return "paint";
@@ -244,6 +278,7 @@ function toTimelineEvent(span: TimelineSpan, selected: Set<TimelineSpan>): Timel
     threadRole: span.threadRole,
     startUs: span.startUs,
     endUs: span.endUs,
+    async: span.async,
     children: children.length ? children : undefined,
   };
 }
@@ -256,7 +291,17 @@ type NormalizedTimelineEvent = {
   processId: number;
   threadId: number;
   threadName: string;
+  asyncId: string;
+  asyncScope: string;
 };
+
+function readTimelineId(value: unknown) {
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  const object = readObject(value);
+  if (object.global !== undefined) return `global:${String(object.global)}`;
+  if (object.local !== undefined) return `local:${String(object.local)}`;
+  return "";
+}
 
 function normalizeTimelineEvent(raw: unknown): NormalizedTimelineEvent {
   const source = readObject(raw);
@@ -270,12 +315,14 @@ function normalizeTimelineEvent(raw: unknown): NormalizedTimelineEvent {
     processId: readNumber(json.pid ?? source.processId),
     threadId: readNumber(json.tid ?? source.threadId),
     threadName: String(args.name ?? ""),
+    asyncId: readTimelineId(json.id ?? source.id ?? json.id2 ?? source.id2),
+    asyncScope: String(json.scope ?? json.s ?? source.scope ?? source.s ?? ""),
   };
 }
 
 function timelineEventKey(raw: unknown) {
   const event = normalizeTimelineEvent(raw);
-  return `${event.processId}|${event.threadId}|${event.timestampUs}|${event.tracePhase}|${event.durationUs}|${event.name}`;
+  return `${event.processId}|${event.threadId}|${event.timestampUs}|${event.tracePhase}|${event.durationUs}|${event.asyncScope}|${event.asyncId}|${event.name}`;
 }
 
 export function mergeTimelineEventBatches(batches: unknown[][]) {
@@ -317,17 +364,25 @@ function inferThreadRoles(events: NormalizedTimelineEvent[]) {
   return roles;
 }
 
+function tracePhaseOrder(phase: string) {
+  if (phase === "M") return 0;
+  if (phase === "B" || phase === "b") return 1;
+  if (phase === "E" || phase === "e") return 3;
+  return 2;
+}
+
 export function createTimelineIndex(rawEvents: unknown[]): TimelineIndex {
-  type OpenEvent = { name: string; startUs: number; phase: TimelinePhase };
+  type OpenEvent = { name: string; startUs: number; phase: TimelinePhase; threadId: number };
   const stacks = new Map<number, OpenEvent[]>();
+  const asyncStacks = new Map<string, OpenEvent[]>();
   const indexedSpans: TimelineIndex["spans"] = [];
   const normalized = rawEvents
     .map(normalizeTimelineEvent)
     .filter((event) => event.timestampUs > 0 || event.tracePhase === "M")
-    .sort((a, b) => a.timestampUs - b.timestampUs || (a.tracePhase === "B" ? -1 : 1));
+    .sort((a, b) => a.timestampUs - b.timestampUs || tracePhaseOrder(a.tracePhase) - tracePhaseOrder(b.tracePhase));
   const threadRoles = inferThreadRoles(normalized);
 
-  const addSpan = (name: string, startUs: number, endUs: number, phase: TimelinePhase, threadId: number) => {
+  const addSpan = (name: string, startUs: number, endUs: number, phase: TimelinePhase, threadId: number, async = false) => {
     if (endUs - startUs < 20) return;
     indexedSpans.push({
       id: `timeline-${threadId}-${startUs}-${indexedSpans.length}`,
@@ -337,6 +392,7 @@ export function createTimelineIndex(rawEvents: unknown[]): TimelineIndex {
       threadRole: threadRoles.get(threadId) ?? "unknown",
       startUs,
       endUs,
+      async,
     });
   };
 
@@ -350,10 +406,11 @@ export function createTimelineIndex(rawEvents: unknown[]): TimelineIndex {
         name: event.name,
         startUs: event.timestampUs,
         phase: inferTimelinePhase(event.name, inheritedPhase),
+        threadId: event.threadId,
       });
     } else if (event.tracePhase === "E" && stack.length) {
       const open = stack.pop()!;
-      addSpan(open.name, open.startUs, event.timestampUs, open.phase, event.threadId);
+      addSpan(open.name, open.startUs, event.timestampUs, open.phase, open.threadId);
     } else if (event.tracePhase === "X") {
       addSpan(
         event.name,
@@ -362,6 +419,22 @@ export function createTimelineIndex(rawEvents: unknown[]): TimelineIndex {
         inferTimelinePhase(event.name, inheritedPhase),
         event.threadId,
       );
+    } else if (event.tracePhase === "b" && event.asyncId) {
+      const asyncKey = `${event.processId}|${event.asyncScope}|${event.asyncId}`;
+      const asyncStack = asyncStacks.get(asyncKey) ?? [];
+      asyncStack.push({
+        name: event.name,
+        startUs: event.timestampUs,
+        phase: inferTimelinePhase(event.name, inheritedPhase),
+        threadId: event.threadId,
+      });
+      asyncStacks.set(asyncKey, asyncStack);
+    } else if (event.tracePhase === "e" && event.asyncId) {
+      const asyncKey = `${event.processId}|${event.asyncScope}|${event.asyncId}`;
+      const asyncStack = asyncStacks.get(asyncKey);
+      const open = asyncStack?.pop();
+      if (open) addSpan(open.name, open.startUs, event.timestampUs, open.phase, open.threadId, true);
+      if (!asyncStack?.length) asyncStacks.delete(asyncKey);
     }
   }
 
@@ -396,6 +469,11 @@ export function extractFrameTimelineEventsFromIndex(index: TimelineIndex, frameS
     const stack: TimelineSpan[] = [];
     threadSpans.sort((a, b) => a.startUs - b.startUs || b.endUs - a.endUs);
     for (const span of threadSpans) {
+      // 비동기 구간은 연속 CPU 점유가 아니므로 동기 이벤트의 self 시간에서 빼지 않는다.
+      if (span.async) {
+        roots.push(span);
+        continue;
+      }
       while (stack.length && !(stack[stack.length - 1].startUs <= span.startUs && span.endUs <= stack[stack.length - 1].endUs)) {
         stack.pop();
       }
@@ -418,6 +496,7 @@ export function extractFrameTimelineEventsFromIndex(index: TimelineIndex, frameS
   const selected = new Set<TimelineSpan>([
     ...rankedSpans.slice(0, 60),
     ...rankedSpans.filter((span) => timelineEventOrigin(span.name) === "app").slice(0, 30),
+    ...rankedSpans.filter((span) => isDbTimelineEvent(span.name)).slice(0, 30),
   ]);
   for (const span of [...selected]) {
     let parent = span.parent;
@@ -435,6 +514,54 @@ export function extractFrameTimelineEventsFromIndex(index: TimelineIndex, frameS
 
 export function extractFrameTimelineEvents(rawEvents: unknown[], frameStartUs: number, frameElapsedUs: number) {
   return extractFrameTimelineEventsFromIndex(createTimelineIndex(rawEvents), frameStartUs, frameElapsedUs);
+}
+
+function timelinePercentile(values: number[], target: number) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * target) - 1)];
+}
+
+export function summarizeDbTimeline(index: TimelineIndex, jankWindows: TimelineFrameWindow[] = []): DbTimelineSummary {
+  const dbSpans = index.spans.filter((span) => isDbTimelineEvent(span.name));
+  const durations = dbSpans.map((span) => (span.endUs - span.startUs) / 1000);
+  const jankFrames = new Set<number>();
+  let jankEventCount = 0;
+  const byQuery = new Map<string, { durations: number[]; jankEventCount: number; jankFrames: Set<number> }>();
+
+  for (const span of dbSpans) {
+    const overlappingFrames = jankWindows.filter((window) => span.startUs < window.endUs && span.endUs > window.startUs);
+    if (overlappingFrames.length) jankEventCount += 1;
+    const query = byQuery.get(span.name) ?? { durations: [], jankEventCount: 0, jankFrames: new Set<number>() };
+    query.durations.push((span.endUs - span.startUs) / 1000);
+    if (overlappingFrames.length) query.jankEventCount += 1;
+    for (const frame of overlappingFrames) {
+      query.jankFrames.add(frame.frameNumber);
+      jankFrames.add(frame.frameNumber);
+    }
+    byQuery.set(span.name, query);
+  }
+
+  const queries = [...byQuery.entries()]
+    .map(([name, query]) => ({
+      name,
+      count: query.durations.length,
+      jankEventCount: query.jankEventCount,
+      jankFrameCount: query.jankFrames.size,
+      p95Ms: timelinePercentile(query.durations, 0.95),
+      maxMs: query.durations.reduce((max, duration) => Math.max(max, duration), 0),
+    }))
+    .sort((a, b) => b.jankEventCount - a.jankEventCount || b.maxMs - a.maxMs || b.count - a.count)
+    .slice(0, 20);
+
+  return {
+    eventCount: dbSpans.length,
+    jankEventCount,
+    jankFrameCount: jankFrames.size,
+    p95Ms: timelinePercentile(durations, 0.95),
+    maxMs: durations.reduce((max, duration) => Math.max(max, duration), 0),
+    queries,
+  };
 }
 
 export function combinedTimelineDurationMs(events: TimelineEvent[]) {

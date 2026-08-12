@@ -7,8 +7,11 @@ import {
   extractCpuWindowProfile,
   extractFrameTimelineEvents,
   findSourceMatches,
+  isDbTimelineEvent,
   mergeTimelineEventBatches,
+  summarizeDbTimeline,
   timelineEventOrigin,
+  createTimelineIndex,
 } from "../app/jank-analysis.ts";
 
 function flatten(events) {
@@ -92,6 +95,11 @@ test("앱 화면·컴포넌트 위젯은 app으로 유지된다", () => {
   }
 });
 
+test("DB 인터셉터 이벤트를 별도 origin으로 분류한다", () => {
+  assert.equal(isDbTimelineEvent("DB: SELECT * FROM notes"), true);
+  assert.equal(timelineEventOrigin("DB: SELECT * FROM notes"), "database");
+});
+
 test("엔진 메시지·아틀라스·GC 변형 이벤트를 앱 이벤트로 분류하지 않는다", () => {
   assert.equal(timelineEventOrigin("BulkUpdateAtlasBitmap"), "engine");
   assert.equal(timelineEventOrigin("DartIsolate::HandleMessage"), "engine");
@@ -172,11 +180,61 @@ test("프레임 밖으로 이어진 이벤트 시간을 프레임 구간으로 �
   assert.equal(events[0].selfMs, 10);
 });
 
+test("TimelineTask의 비동기 b/e DB 이벤트를 task id로 연결한다", () => {
+  const events = extractFrameTimelineEvents([
+    { name: "thread_name", ph: "M", ts: 1, tid: 1, args: { name: "1.ui" } },
+    { json: { name: "DB: SELECT * FROM notes", ph: "b", ts: 1000, pid: 10, tid: 1, id2: { local: "0x1" }, args: { filterKey: "digitalpage.db" } } },
+    { json: { name: "DB: SELECT * FROM notes", ph: "e", ts: 6000, pid: 10, tid: 2, id2: { local: "0x1" }, args: { filterKey: "digitalpage.db" } } },
+  ], 1000, 10000);
+  const dbEvent = flatten(events).find((event) => event.name === "DB: SELECT * FROM notes");
+
+  assert.equal(dbEvent?.durationMs, 5);
+  assert.equal(dbEvent?.selfMs, 5);
+  assert.equal(dbEvent?.phase, "database");
+  assert.equal(dbEvent?.async, true);
+});
+
+test("비동기 DB 구간은 동기 부모 이벤트의 self 시간에서 차감하지 않는다", () => {
+  const events = extractFrameTimelineEvents([
+    { name: "Animator::BeginFrame", ph: "B", ts: 1000, tid: 1 },
+    { name: "DB: SELECT * FROM notes", ph: "b", ts: 2000, pid: 10, tid: 1, id: "0x1" },
+    { name: "DB: SELECT * FROM notes", ph: "e", ts: 6000, pid: 10, tid: 1, id: "0x1" },
+    { name: "Animator::BeginFrame", ph: "E", ts: 11000, tid: 1 },
+  ], 1000, 10000);
+  const parent = flatten(events).find((event) => event.name === "Animator::BeginFrame");
+
+  assert.equal(parent?.selfMs, 10);
+});
+
 test("Timeline stream과 종료 snapshot의 중복 이벤트를 한 번만 보존한다", () => {
   const event = { name: "HomeBanner", ph: "X", ts: 1000, dur: 2000, pid: 1, tid: 2 };
   const merged = mergeTimelineEventBatches([[event], [event, { ...event, ts: 4000 }]]);
 
   assert.equal(merged.length, 2);
+});
+
+test("같은 시각의 비동기 이벤트도 task id가 다르면 모두 보존한다", () => {
+  const first = { name: "DB: SELECT 1", ph: "b", ts: 1000, pid: 1, tid: 2, id: "0x1" };
+  const second = { ...first, id: "0x2" };
+
+  assert.equal(mergeTimelineEventBatches([[first, second]]).length, 2);
+});
+
+test("DB Timeline 통계와 JANK 중첩 프레임을 집계한다", () => {
+  const index = createTimelineIndex([
+    { name: "DB: SELECT * FROM notes", ph: "b", ts: 1000, pid: 1, tid: 1, id: "0x1" },
+    { name: "DB: SELECT * FROM notes", ph: "e", ts: 5000, pid: 1, tid: 1, id: "0x1" },
+    { name: "DB: UPDATE notes SET dirty = ?", ph: "b", ts: 20000, pid: 1, tid: 1, id: "0x2" },
+    { name: "DB: UPDATE notes SET dirty = ?", ph: "e", ts: 30000, pid: 1, tid: 1, id: "0x2" },
+  ]);
+  const summary = summarizeDbTimeline(index, [{ frameNumber: 7, startUs: 2000, endUs: 6000 }]);
+
+  assert.equal(summary.eventCount, 2);
+  assert.equal(summary.jankEventCount, 1);
+  assert.equal(summary.jankFrameCount, 1);
+  assert.equal(summary.p95Ms, 10);
+  assert.equal(summary.maxMs, 10);
+  assert.equal(summary.queries.find((query) => query.name.includes("SELECT"))?.jankFrameCount, 1);
 });
 
 test("UI와 Raster thread 역할을 이벤트 트리에서 분리한다", () => {

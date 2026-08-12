@@ -136,6 +136,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .empty-state .measurement-controls { width: min(860px, 92vw); margin: 4px 0 16px; padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
 .timeline-capture-status { grid-column: 2; color: var(--muted); font: 11px var(--font-mono); text-align: right; }
 .timeline-capture-status.warning { color: var(--amber); }
+.timeline-capture-status .db-active { color: var(--green); }
 
 .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
 .metric-card { min-height: 140px; padding: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
@@ -262,6 +263,7 @@ td.over { color: var(--rose); font-weight: 700; }
 .phase-badge.layout { color: var(--violet); background: color-mix(in srgb, var(--violet) 10%, transparent); }
 .phase-badge.paint { color: var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent); }
 .phase-badge.raster { color: var(--rose); background: color-mix(in srgb, var(--rose) 10%, transparent); }
+.phase-badge.database { color: var(--green); background: color-mix(in srgb, var(--green) 10%, transparent); }
 .phase-badge.system { color: var(--subtle); background: var(--surface-3); }
 .event-more { margin: 9px 0 0; color: var(--muted); font-size: 10px; }
 .raw-event { max-height: 440px; margin: 0; padding: 18px; overflow: auto; color: var(--text); background: var(--surface-2); font: 11px/1.7 var(--font-mono); white-space: pre-wrap; }

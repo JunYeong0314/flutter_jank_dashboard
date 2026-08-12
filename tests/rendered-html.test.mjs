@@ -40,6 +40,11 @@ test("대시보드 핵심 분석 화면을 제공한다", async () => {
   assert.match(page, /createTimelineIndex/);
   assert.match(page, /세션 분석 복사/);
   assert.match(page, /buildSessionAnalysisPrompt/);
+  assert.match(page, /겹친 DB Timeline/);
+  assert.match(page, /JANK 중첩/);
+  assert.match(analysis, /event\.tracePhase === "b"/);
+  assert.match(analysis, /event\.tracePhase === "e"/);
+  assert.match(analysis, /summarizeDbTimeline/);
   assert.match(analysis, /Reactor/);
   assert.match(page, /특정 화면을 추정하지 마세요/);
   assert.match(page, /엔진·프레임워크 이벤트만으로는 현재 화면의 Dart 코드를 특정할 수 없습니다/);

@@ -15,11 +15,14 @@ import {
   extractCpuWindowProfile,
   extractFrameTimelineEventsFromIndex,
   findSourceMatches,
+  isDbTimelineEvent,
   isSystemTimelineEvent,
   mergeTimelineEventBatches,
+  summarizeDbTimeline,
   timelineEventOrigin,
   type CpuHotspot,
   type CpuStackSummary,
+  type DbTimelineSummary,
   type SourceFile,
   type TimelineEvent,
 } from "./jank-analysis";
@@ -70,6 +73,7 @@ type MeasurementSession = {
   timelineEventCount?: number;
   timelineTruncated?: boolean;
   detailedJankCount?: number;
+  dbTimeline?: DbTimelineSummary;
 };
 
 type SessionStats = {
@@ -185,6 +189,7 @@ function findJankSequences(frames: FrameRecord[], budget: number) {
 function buildAiAnalysisPrompt(frame: FrameRecord, budget: number, sourceFiles: SourceFile[], metadata: VmMetadata) {
   const classification = classify(frame.uiMs, frame.rasterMs, budget);
   const candidates = getCandidateEvents(frame, budget).slice(0, 5);
+  const dbEvents = flattenEvents(frame.events).filter((event) => isDbTimelineEvent(event.name));
   const sourceMatches = candidates
     .flatMap((event) => findSourceMatches(event.name, sourceFiles).slice(0, 2).map((match) => ({ eventName: event.name, match })))
     .slice(0, 8);
@@ -221,6 +226,9 @@ function buildAiAnalysisPrompt(frame: FrameRecord, budget: number, sourceFiles: 
 ## 상위 원인 후보
 ${candidates.length ? candidates.map((event, index) => `${index + 1}. ${event.name} [${event.phase}] 전체 ${event.durationMs.toFixed(2)}ms / 자체 ${event.selfMs.toFixed(2)}ms`).join("\n") : "상세 원인 이벤트가 없습니다."}
 
+## 해당 프레임 DB Timeline
+${dbEvents.length ? dbEvents.map((event) => `- ${event.name} · 프레임 내 중첩 ${event.durationMs.toFixed(2)}ms`).join("\n") : "- 프레임과 겹친 DB 인터셉터 이벤트가 없습니다."}
+
 ## 연결된 소스 위치 후보
 ${sourceSummary}
 
@@ -237,6 +245,7 @@ ${frame.cpuStacks?.length ? frame.cpuStacks.map((stack) => `- ${stack.sampleCoun
 - 상위 원인 후보가 비어 있으면 이 데이터만으로 앱 코드 원인을 특정할 수 없습니다.
 - CPU 샘플과 호출 스택은 루트 isolate(UI/Dart 스레드) 기준이므로 Raster 스레드 작업의 직접 증거로 사용하지 마세요.
 - sigprocmask 등 libc 시그널 처리 프레임은 샘플링 프로파일러의 흔적일 수 있으며 실제 작업의 증거로 사용하지 마세요.
+- DB Timeline 시간은 비동기 wall-clock 구간이며 프레임과 겹쳤다는 사실만으로 JANK 원인이라고 단정하지 마세요.
 
 ## 프레임 이벤트 요약
 ${eventSummary || "상세 이벤트가 없습니다."}
@@ -293,6 +302,7 @@ function buildSessionAnalysisPrompt(
     : 0;
   const jankSequences = findJankSequences(frames, budget).filter((sequence) => sequence.length > 1).slice(0, 10);
   const detailedJankCount = jankFrames.filter(hasDetailedTimeline).length;
+  const dbTimeline = session?.dbTimeline;
 
   return `# Flutter JANK 녹화 세션 종합 분석 요청
 
@@ -329,6 +339,12 @@ ${jankSequences.length ? jankSequences.map((sequence) => `- ${sequence.length}�
 ## 반복 앱 이벤트 후보
 ${rankedCandidates.length ? rankedCandidates.map(([name, value]) => `- ${name}: ${value.frameCount}개 JANK 프레임 · self 합계 ${value.selfMs.toFixed(2)}ms · inclusive 합계 ${value.inclusiveMs.toFixed(2)}ms`).join("\n") : "- 정확히 식별된 앱 이벤트가 없습니다."}
 
+## DB Timeline
+${dbTimeline ? `- 완료된 DB 작업: ${dbTimeline.eventCount}개
+- JANK와 겹친 DB 작업: ${dbTimeline.jankEventCount}개 / ${dbTimeline.jankFrameCount}개 JANK 프레임
+- DB 경과시간 P95 / Max: ${dbTimeline.p95Ms.toFixed(2)}ms / ${dbTimeline.maxMs.toFixed(2)}ms
+${dbTimeline.queries.length ? dbTimeline.queries.slice(0, 10).map((query) => `- ${query.name} · ${query.count}회 · P95 ${query.p95Ms.toFixed(2)}ms · Max ${query.maxMs.toFixed(2)}ms · JANK 중첩 ${query.jankEventCount}회/${query.jankFrameCount}프레임`).join("\n") : "- 수집된 DB 인터셉터 이벤트가 없습니다."}` : "- 이 세션에는 DB Timeline 집계 정보가 없습니다. 이전 형식으로 저장됐거나 DB 분석 지원 전 세션일 수 있습니다."}
+
 ## CPU 샘플 상위 함수
 ${cpuHotspots.length ? cpuHotspots.slice(0, 15).map((entry) => `- ${entry.name} · exclusive ${entry.exclusiveSamples} · inclusive ${entry.inclusiveSamples} · ${entry.url}`).join("\n") : "- CPU 샘플을 가져오지 못했거나 유효한 함수가 없습니다."}
 
@@ -344,6 +360,7 @@ ${sourceMatches.length ? sourceMatches.map(({ name, match }) => `- ${name}: ${ma
 - CPU 샘플과 호출 스택은 루트 isolate(UI/Dart 스레드) 기준입니다. Raster 스레드와 백그라운드 isolate 작업은 포함되지 않으므로 RASTER JANK의 직접 원인으로 단정하지 마세요.
 - sigprocmask 등 libc 시그널 처리 프레임은 샘플링 프로파일러의 흔적일 수 있으며 실제 작업의 증거로 사용하지 마세요.
 - 긴 세션에서는 CPU 샘플 버퍼가 초반 구간을 덮어쓸 수 있어, 샘플이 없다는 것이 CPU 작업이 없었다는 의미는 아닙니다.
+- DB Timeline은 비동기 wall-clock 시간입니다. JANK 중첩은 상관관계이며 CPU를 직접 점유한 시간이나 인과관계를 의미하지 않습니다.
 
 ## 요청 사항
 1. UI와 Raster 병목을 세션 통계로 먼저 판정하세요.
@@ -484,6 +501,7 @@ function getCandidateEvents(frame: FrameRecord, budget: number) {
   return flattenEvents(frame.events)
     .filter((event) => {
       if (isSystemTimelineEvent(event.name)) return false;
+      if (isDbTimelineEvent(event.name)) return false;
       if (classification === "ui" || classification === "both") {
         return event.threadRole !== "raster" && event.phase !== "raster";
       }
@@ -669,6 +687,7 @@ function FrameAnalysisModal({
   const selectedEvents = useMemo(() => flattenEvents(frame.events), [frame]);
   const causeCandidates = useMemo(() => getCandidateEvents(frame, budget).slice(0, 3), [frame, budget]);
   const eventPreview = useMemo(() => [...selectedEvents].sort((a, b) => b.durationMs - a.durationMs).slice(0, 10), [selectedEvents]);
+  const dbEvents = useMemo(() => selectedEvents.filter((event) => isDbTimelineEvent(event.name)), [selectedEvents]);
   const diagnosis = getDiagnosis(frame, budget);
   const classification = classify(frame.uiMs, frame.rasterMs, budget);
 
@@ -744,6 +763,23 @@ function FrameAnalysisModal({
               </div>
 
               <SourceLocations events={causeCandidates} sourceFiles={sourceFiles} onOpenSourcePicker={onOpenSourcePicker} />
+
+              {dbEvents.length ? (
+                <section className="event-summary modal-events db-timeline-events">
+                  <div className="section-label"><span>겹친 DB Timeline</span><small>비동기 wall-clock · {dbEvents.length}개</small></div>
+                  <div className="event-summary-list">
+                    {dbEvents.map((event) => (
+                      <div className="event-summary-row" key={event.id}>
+                        <span className="phase-badge database">DB</span>
+                        <strong title={event.name}>{event.name}</strong>
+                        <span>겹침 {event.durationMs.toFixed(1)}ms</span>
+                        <span>상관관계</span>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="duration-help">프레임과 실행 시간이 겹친 쿼리입니다. 중첩만으로 JANK 원인이라고 단정하지 않습니다.</p>
+                </section>
+              ) : null}
 
               {frame.cpuHotspots?.length ? (
                 <section className="event-summary modal-events frame-cpu-samples">
@@ -1213,10 +1249,10 @@ export default function Home() {
         const runtime = String(vm.version ?? "Dart VM").split(" (")[0];
 
         setVmMetadata({ app: appName, device, runtime });
-        await Promise.all([
-          rpc("streamListen", { streamId: "Extension" }),
-          rpc("streamListen", { streamId: "Timeline" }),
-        ]);
+        // Timeline 스트림은 여기(연결 시점)가 아니라 녹화 시작 시에만 구독한다.
+        // 연결만 해둔 대기 상태에서도 VM이 초당 수천 개의 이벤트를 직렬화·전송하는
+        // 상시 부하를 앱에 주지 않기 위함. Extension(Flutter.Frame)은 저용량이라 유지한다.
+        await rpc("streamListen", { streamId: "Extension" });
         await Promise.allSettled([
           rpc("ext.flutter.profileWidgetBuilds", { isolateId: firstIsolateId, enabled: "false" }),
           rpc("ext.flutter.profileRenderObjectLayouts", { isolateId: firstIsolateId, enabled: "false" }),
@@ -1305,6 +1341,9 @@ export default function Home() {
         rpc("clearVMTimeline"),
         rpc("clearCpuSamples", { isolateId }),
       ]);
+      // Timeline 스트림은 녹화 구간에만 구독한다. 이미 구독된 상태(직전 종료 시 해제 실패 등)면
+      // 오류가 나도 무방하다 — 종료 시점의 getVMTimeline 스냅샷 병합이 이벤트를 복구한다.
+      await Promise.allSettled([rpc("streamListen", { streamId: "Timeline" })]);
     } catch (error) {
       await Promise.allSettled([
         rpc("ext.flutter.profileWidgetBuilds", { isolateId, enabled: "false" }),
@@ -1357,6 +1396,8 @@ export default function Home() {
     setMeasurementStatus("processing");
 
     const rpc = rpcRef.current;
+    // 녹화 종료와 함께 Timeline 스트리밍도 해제해 대기 상태의 앱을 조용하게 유지한다.
+    if (rpc) await Promise.allSettled([rpc("streamCancel", { streamId: "Timeline" })]);
     const isolateId = isolateIdRef.current;
     const capturedFrames = framesRef.current;
     const windows = [...frameWindowsRef.current.values()].filter((window) => window.startUs > 0 && window.elapsedUs > 0);
@@ -1396,6 +1437,14 @@ export default function Home() {
 
     const mergedTimelineEvents = mergeTimelineEventBatches([...timelineEventBlocksRef.current, timelineSnapshot]);
     const timelineIndex = createTimelineIndex(mergedTimelineEvents);
+    const jankWindows = capturedFrames.flatMap((frame) => {
+      if (classify(frame.uiMs, frame.rasterMs, budgetRef.current) === "smooth") return [];
+      const window = frameWindowsRef.current.get(frame.frameNumber);
+      return window?.startUs && window.elapsedUs
+        ? [{ frameNumber: frame.frameNumber, startUs: window.startUs, endUs: window.startUs + window.elapsedUs }]
+        : [];
+    });
+    const dbTimeline = summarizeDbTimeline(timelineIndex, jankWindows);
     enrichedFrames = capturedFrames.map((frame) => {
       if (frame.uiMs <= budgetRef.current && frame.rasterMs <= budgetRef.current) return frame;
       const window = frameWindowsRef.current.get(frame.frameNumber);
@@ -1431,6 +1480,7 @@ export default function Home() {
       timelineEventCount: mergedTimelineEvents.length,
       timelineTruncated: timelineTruncatedRef.current,
       detailedJankCount,
+      dbTimeline,
     } : current);
     setMeasurementStatus("completed");
     setToast(enrichedFrames.length
@@ -1755,6 +1805,7 @@ export default function Home() {
             />
             <div className={`timeline-capture-status ${timelineTruncated ? "warning" : ""}`}>
               Timeline {timelineEventCount.toLocaleString()} events · 상세 JANK {measurementSession?.detailedJankCount ?? 0}/{stats.jankCount}
+              {measurementSession?.dbTimeline && <> · <span className={measurementSession.dbTimeline.eventCount ? "db-active" : ""}>DB {measurementSession.dbTimeline.eventCount}개 · JANK 중첩 {measurementSession.dbTimeline.jankEventCount}개/{measurementSession.dbTimeline.jankFrameCount}프레임</span></>}
               {timelineTruncated && " · 저장 한도 초과"}
             </div>
           </section>
