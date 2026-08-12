@@ -6,7 +6,25 @@ export type TimelineEvent = {
   phase: TimelinePhase;
   durationMs: number;
   selfMs: number;
+  threadId?: number;
+  threadRole?: TimelineThreadRole;
+  startUs?: number;
+  endUs?: number;
   children?: TimelineEvent[];
+};
+
+export type TimelineThreadRole = "ui" | "raster" | "unknown";
+
+export type TimelineIndex = {
+  spans: Array<{
+    id: string;
+    name: string;
+    phase: TimelinePhase;
+    threadId: number;
+    threadRole: TimelineThreadRole;
+    startUs: number;
+    endUs: number;
+  }>;
 };
 
 export type SourceFile = {
@@ -23,6 +41,18 @@ export type SourceMatch = {
 
 export type TimelineEventOrigin = "app" | "framework" | "engine";
 
+export type CpuHotspot = {
+  name: string;
+  url: string;
+  inclusiveSamples: number;
+  exclusiveSamples: number;
+};
+
+export type CpuStackSummary = {
+  sampleCount: number;
+  frames: string[];
+};
+
 type JsonMap = Record<string, unknown>;
 
 type TimelineSpan = {
@@ -30,6 +60,7 @@ type TimelineSpan = {
   name: string;
   phase: TimelinePhase;
   threadId: number;
+  threadRole: TimelineThreadRole;
   startUs: number;
   endUs: number;
   selfUs: number;
@@ -37,10 +68,11 @@ type TimelineSpan = {
   children: TimelineSpan[];
 };
 
-const engineEventPattern = /^(Animator|Compositor|DisplayList|Engine|GPURasterizer|Impeller|OpenGL|Pipeline|RasterCache|Rasterizer|Reactor|RenderPass|ShaderCompiler|Shell|Skia|SurfaceFrame|Vulkan|VsyncWaiter)(::|$)/i;
-const engineDetailPattern = /Collect(New|Old)Generation|GarbageCollect|EncodeCommands|FlushOps|PipelineFull/i;
-const frameworkPhasePattern = /^(Flutter\.Frame|UI build|Raster|BUILD|LAYOUT|PAINT|COMPOSITING|FINALIZE TREE|Frame|VSYNC)$/i;
+const engineEventPattern = /^(?:ui\.)?(Animator|AppendToExistingAtlas|AssetManager|BulkUpdateAtlasBitmap|Canvas|Compositor|CompositorContext|ConsolidateHandles|CreateGlyphAtlas|DartIsolate|DefaultPointerDataDispatcher|DisplayList|Engine|GPURasterizer|Impeller|LayerTree|OpenGL|Pipeline|PlatformVsync|RasterCache|Rasterizer|ReactOnce|Reactor(?:GLES)?|RenderPass|RuntimeController|ScheduleSecondaryCallback|SetViewportMetrics|ShaderCompiler|Shell|Skia|Surface(?:Frame|GLES)|TexImage2DInitialization|UpdateAtlasBitmap|Vulkan|VsyncFireCallback|VsyncWaiter)(::|$)/i;
+const engineDetailPattern = /Collect(New|Old)Generation|Concurrent(Mark|Sweep)|GarbageCollect|EncodeCommands|FlushOps|IncrementalMark\w*|Iterate(?:Isolate|Object|Remembered|Store|Weak)\w*|MournWeakHandles|NotifyIdle|ParallelMark|PipelineFull|ProcessIsolateGroupRoots|ProcessWeakHandles|Scavenge|\bSweep\b|SweepLarge/i;
+const frameworkPhasePattern = /^(Flutter\.Frame|UI build|Raster|BUILD|LAYOUT|PAINT|COMPOSITING|FINALIZE TREE|UPDATING COMPOSITING BITS|Frame|VSYNC|POST_FRAME|VsyncProcessCallback|AsyncWaitForVsync)(?: \(root\))?$/i;
 const frameworkRenderObjectPattern = /^_?Render[A-Z_]/;
+const frameworkWidgetPattern = /^(?:AbsorbPointer|Actions|Align|AnimatedBuilder|AnimatedContainer|AnimatedDefaultTextStyle|AnimatedOpacity|AnimatedSwitcher|AnimatedTheme|AppBar|AutomaticKeepAlive|Builder|Card|Center|ClipOval|ClipPath|ClipRRect|ClipRect|ColoredBox|Column|ConstrainedBox|Container|CustomPaint|CustomScrollView|DecoratedBox|DefaultSelectionStyle|DefaultTextStyle|Expanded|FittedBox|Flexible|Focus|FocusScope|FocusTraversalGroup|FractionalTranslation|FutureBuilder|GestureDetector|Hero|Icon|IconButton|IgnorePointer|Image|ImageFiltered|InkWell|KeepAlive|KeyedSubtree|LayoutBuilder|ListView|ListenableBuilder|Listener|Material|MediaQuery|MouseRegion|MultiProvider|NotificationListener|Offstage|Opacity|Overlay|Padding|PageView|Positioned|RawGestureDetector|RepaintBoundary|RichText|Row|SafeArea|Scaffold|Scrollbar|Semantics|SingleChildBuilder|SingleChildScrollView|SizedBox|SliverList|SliverPadding|SliverToBoxAdapter|Spacer|Stack|StreamBuilder|Text|TextButton|Theme|Tooltip|Transform|UnmanagedRestorationScope|ValueListenableBuilder|VectorGraphic|Viewport|_ActionsScope|_FocusInheritedScope|_FocusScopeWithExternalFocusNode|_IconButtonM3|_InheritedProviderScope|_InkFeatures|_InkResponseStateWidget|_MaterialInterior|_NestedHook|_ParentInkResponseProvider|_RootWidget|_ScrollNotificationObserverScope|_ShapeBorderPaint|_SingleChildViewport|_Theater)(?:<.*>)?$/;
 
 function readObject(value: unknown): JsonMap {
   return value && typeof value === "object" ? value as JsonMap : {};
@@ -51,16 +83,76 @@ function readNumber(value: unknown) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function cpuFunctionDetails(entry: JsonMap) {
+  const functionRef = readObject(entry.function);
+  return {
+    name: String(functionRef.name ?? entry.name ?? "알 수 없는 함수"),
+    url: String(entry.resolvedUrl ?? readObject(functionRef.owner).uri ?? "—"),
+  };
+}
+
+export function extractCpuHotspots(payload: JsonMap): CpuHotspot[] {
+  const functions = Array.isArray(payload.functions) ? payload.functions.map(readObject) : [];
+  return functions
+    .map((entry) => ({
+      ...cpuFunctionDetails(entry),
+      inclusiveSamples: readNumber(entry.inclusiveTicks),
+      exclusiveSamples: readNumber(entry.exclusiveTicks),
+    }))
+    .filter((entry) => entry.inclusiveSamples > 0 || entry.exclusiveSamples > 0)
+    .sort((a, b) => b.exclusiveSamples - a.exclusiveSamples || b.inclusiveSamples - a.inclusiveSamples)
+    .slice(0, 20);
+}
+
+export function extractCpuWindowProfile(payload: JsonMap, startUs: number, endUs: number) {
+  const functions = Array.isArray(payload.functions) ? payload.functions.map(readObject) : [];
+  const samples = Array.isArray(payload.samples) ? payload.samples.map(readObject) : [];
+  const counts = new Map<number, { inclusive: number; exclusive: number }>();
+  const stacks = new Map<string, CpuStackSummary>();
+
+  for (const sample of samples) {
+    const timestamp = readNumber(sample.timestamp);
+    if (timestamp < startUs || timestamp > endUs || !Array.isArray(sample.stack)) continue;
+    const stack = sample.stack.map(readNumber).filter((index) => index >= 0 && index < functions.length);
+    stack.forEach((index, position) => {
+      const current = counts.get(index) ?? { inclusive: 0, exclusive: 0 };
+      current.inclusive += 1;
+      if (position === 0) current.exclusive += 1;
+      counts.set(index, current);
+    });
+
+    const stackFrames = stack.slice(0, 12).map((index) => cpuFunctionDetails(functions[index]).name);
+    if (!stackFrames.length) continue;
+    const key = stackFrames.join("\u0000");
+    const currentStack = stacks.get(key) ?? { sampleCount: 0, frames: stackFrames };
+    currentStack.sampleCount += 1;
+    stacks.set(key, currentStack);
+  }
+
+  const hotspots = [...counts.entries()]
+    .map(([index, count]) => ({
+      ...cpuFunctionDetails(functions[index]),
+      inclusiveSamples: count.inclusive,
+      exclusiveSamples: count.exclusive,
+    }))
+    .sort((a, b) => b.exclusiveSamples - a.exclusiveSamples || b.inclusiveSamples - a.inclusiveSamples)
+    .slice(0, 10);
+  const stackSummaries = [...stacks.values()].sort((a, b) => b.sampleCount - a.sampleCount).slice(0, 5);
+  return { hotspots, stacks: stackSummaries };
+}
+
 function escapeRegExp(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export function timelineEventOrigin(name: string): TimelineEventOrigin {
   const normalizedName = name.trim();
-  if (engineEventPattern.test(normalizedName) || engineDetailPattern.test(normalizedName)) {
+  // "Build Instance of 'X' (sync)" 형식은 감싼 이벤트 이름이 아니라 내부 위젯 클래스 X 기준으로 분류한다.
+  const subjectName = normalizedName.match(/^Build Instance of '([^']+)'/)?.[1] ?? normalizedName;
+  if (engineEventPattern.test(subjectName) || engineDetailPattern.test(subjectName)) {
     return "engine";
   }
-  if (frameworkPhasePattern.test(normalizedName) || frameworkRenderObjectPattern.test(normalizedName)) {
+  if (frameworkPhasePattern.test(subjectName) || frameworkRenderObjectPattern.test(subjectName) || frameworkWidgetPattern.test(subjectName)) {
     return "framework";
   }
   return "app";
@@ -81,11 +173,13 @@ export function inferTimelinePhase(name: string, inherited: TimelinePhase = "bui
 function sourceIdentifierForEvent(eventName: string) {
   if (timelineEventOrigin(eventName) !== "app" || eventName.includes("::")) return null;
 
-  const withoutBuildSuffix = eventName.trim().replace(/\.build$/, "");
-  const withoutGenerics = withoutBuildSuffix.replace(/<.*>$/, "");
-  return /^[_$A-Za-z][_$A-Za-z0-9]*$/.test(withoutGenerics)
-    ? withoutGenerics
-    : null;
+  const buildInstanceMatch = eventName.match(/^Build Instance of '([^']+)'/);
+  const baseName = (buildInstanceMatch?.[1] ?? eventName.trim()).replace(/\.build$/, "");
+  const withoutGenerics = baseName.replace(/<.*>$/, "");
+  if (!/^[_$A-Za-z][_$A-Za-z0-9]*$/.test(withoutGenerics)) return null;
+  return frameworkWidgetPattern.test(withoutGenerics) || frameworkRenderObjectPattern.test(withoutGenerics)
+    ? null
+    : withoutGenerics;
 }
 
 export function findSourceMatches(eventName: string, sourceFiles: SourceFile[]): SourceMatch[] {
@@ -146,45 +240,103 @@ function toTimelineEvent(span: TimelineSpan, selected: Set<TimelineSpan>): Timel
     phase: span.phase,
     durationMs: (span.endUs - span.startUs) / 1000,
     selfMs: span.selfUs / 1000,
+    threadId: span.threadId,
+    threadRole: span.threadRole,
+    startUs: span.startUs,
+    endUs: span.endUs,
     children: children.length ? children : undefined,
   };
 }
 
-export function extractFrameTimelineEvents(rawEvents: unknown[], frameStartUs: number, frameElapsedUs: number) {
-  type OpenEvent = { name: string; startUs: number; phase: TimelinePhase };
-  type NormalizedEvent = { name: string; tracePhase: string; timestampUs: number; durationUs: number; threadId: number };
+type NormalizedTimelineEvent = {
+  name: string;
+  tracePhase: string;
+  timestampUs: number;
+  durationUs: number;
+  processId: number;
+  threadId: number;
+  threadName: string;
+};
 
-  const frameEndUs = frameStartUs + Math.max(frameElapsedUs, 1);
+function normalizeTimelineEvent(raw: unknown): NormalizedTimelineEvent {
+  const source = readObject(raw);
+  const json = Object.keys(readObject(source.json)).length ? readObject(source.json) : source;
+  const args = readObject(json.args ?? source.args);
+  return {
+    name: String(json.name ?? "Timeline event"),
+    tracePhase: String(json.ph ?? ""),
+    timestampUs: readNumber(json.ts ?? source.timestamp),
+    durationUs: readNumber(json.dur ?? source.duration),
+    processId: readNumber(json.pid ?? source.processId),
+    threadId: readNumber(json.tid ?? source.threadId),
+    threadName: String(args.name ?? ""),
+  };
+}
+
+function timelineEventKey(raw: unknown) {
+  const event = normalizeTimelineEvent(raw);
+  return `${event.processId}|${event.threadId}|${event.timestampUs}|${event.tracePhase}|${event.durationUs}|${event.name}`;
+}
+
+export function mergeTimelineEventBatches(batches: unknown[][]) {
+  const merged: unknown[] = [];
+  const seen = new Set<string>();
+  for (const batch of batches) {
+    for (const event of batch) {
+      const key = timelineEventKey(event);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(event);
+    }
+  }
+  return merged;
+}
+
+function inferThreadRoles(events: NormalizedTimelineEvent[]) {
+  const threadNames = new Map<number, string>();
+  const scores = new Map<number, { ui: number; raster: number }>();
+  for (const event of events) {
+    if (event.tracePhase === "M" && event.name === "thread_name" && event.threadName) {
+      threadNames.set(event.threadId, event.threadName.toLowerCase());
+    }
+    const score = scores.get(event.threadId) ?? { ui: 0, raster: 0 };
+    if (/Animator::BeginFrame|VsyncProcessCallback|Framework Workload|^BUILD$|^LAYOUT|^PAINT \(root\)|UPDATING COMPOSITING BITS/i.test(event.name)) score.ui += 2;
+    if (/Rasterizer|GPURasterizer|CompositorContext|LayerTree|Reactor|SurfaceFrame|SurfaceGLES|RenderPass|Canvas::|TexImage2D/i.test(event.name)) score.raster += 2;
+    scores.set(event.threadId, score);
+  }
+
+  const roles = new Map<number, TimelineThreadRole>();
+  for (const [threadId, score] of scores) {
+    const name = threadNames.get(threadId) ?? "";
+    if (/(^|\.)ui$|flutter.*ui/.test(name)) roles.set(threadId, "ui");
+    else if (/raster|gpu/.test(name)) roles.set(threadId, "raster");
+    else if (score.ui > score.raster) roles.set(threadId, "ui");
+    else if (score.raster > score.ui) roles.set(threadId, "raster");
+    else roles.set(threadId, "unknown");
+  }
+  return roles;
+}
+
+export function createTimelineIndex(rawEvents: unknown[]): TimelineIndex {
+  type OpenEvent = { name: string; startUs: number; phase: TimelinePhase };
   const stacks = new Map<number, OpenEvent[]>();
-  const ungroupedSpans: TimelineSpan[] = [];
-  const normalized: NormalizedEvent[] = rawEvents
-    .map((raw) => {
-      const source = readObject(raw);
-      const json = Object.keys(readObject(source.json)).length ? readObject(source.json) : source;
-      return {
-        name: String(json.name ?? "Timeline event"),
-        tracePhase: String(json.ph ?? ""),
-        timestampUs: readNumber(json.ts ?? source.timestamp),
-        durationUs: readNumber(json.dur ?? source.duration),
-        threadId: readNumber(json.tid ?? source.threadId),
-      };
-    })
-    .filter((event) => event.timestampUs > 0)
+  const indexedSpans: TimelineIndex["spans"] = [];
+  const normalized = rawEvents
+    .map(normalizeTimelineEvent)
+    .filter((event) => event.timestampUs > 0 || event.tracePhase === "M")
     .sort((a, b) => a.timestampUs - b.timestampUs || (a.tracePhase === "B" ? -1 : 1));
+  const threadRoles = inferThreadRoles(normalized);
 
   const addSpan = (name: string, startUs: number, endUs: number, phase: TimelinePhase, threadId: number) => {
-    const clippedStartUs = Math.max(startUs, frameStartUs);
-    const clippedEndUs = Math.min(endUs, frameEndUs);
-    if (clippedEndUs - clippedStartUs < 20) return;
-    ungroupedSpans.push({
-      id: `timeline-${threadId}-${startUs}-${ungroupedSpans.length}`,
+    if (endUs - startUs < 20) return;
+    indexedSpans.push({
+      id: `timeline-${threadId}-${startUs}-${indexedSpans.length}`,
       name,
       phase,
       threadId,
-      startUs: clippedStartUs,
-      endUs: clippedEndUs,
-      selfUs: clippedEndUs - clippedStartUs,
-      children: [],
+      threadRole: threadRoles.get(threadId) ?? "unknown",
+      startUs,
+      endUs,
     });
   };
 
@@ -212,6 +364,25 @@ export function extractFrameTimelineEvents(rawEvents: unknown[], frameStartUs: n
       );
     }
   }
+
+  return { spans: indexedSpans };
+}
+
+export function extractFrameTimelineEventsFromIndex(index: TimelineIndex, frameStartUs: number, frameElapsedUs: number) {
+  const frameEndUs = frameStartUs + Math.max(frameElapsedUs, 1);
+  const ungroupedSpans: TimelineSpan[] = index.spans
+    .filter((span) => span.startUs < frameEndUs && span.endUs > frameStartUs)
+    .map((span) => {
+      const startUs = Math.max(span.startUs, frameStartUs);
+      const endUs = Math.min(span.endUs, frameEndUs);
+      return {
+        ...span,
+        startUs,
+        endUs,
+        selfUs: endUs - startUs,
+        children: [],
+      };
+    });
 
   const roots: TimelineSpan[] = [];
   const spansByThread = new Map<number, TimelineSpan[]>();
@@ -260,4 +431,35 @@ export function extractFrameTimelineEvents(rawEvents: unknown[], frameStartUs: n
     .filter((root) => selected.has(root))
     .sort((a, b) => a.startUs - b.startUs)
     .map((root) => toTimelineEvent(root, selected));
+}
+
+export function extractFrameTimelineEvents(rawEvents: unknown[], frameStartUs: number, frameElapsedUs: number) {
+  return extractFrameTimelineEventsFromIndex(createTimelineIndex(rawEvents), frameStartUs, frameElapsedUs);
+}
+
+export function combinedTimelineDurationMs(events: TimelineEvent[]) {
+  const intervalsByThread = new Map<number, Array<[number, number]>>();
+  for (const event of events) {
+    if (event.startUs === undefined || event.endUs === undefined) continue;
+    const intervals = intervalsByThread.get(event.threadId ?? -1) ?? [];
+    intervals.push([event.startUs, event.endUs]);
+    intervalsByThread.set(event.threadId ?? -1, intervals);
+  }
+  if (!intervalsByThread.size) return Math.max(0, ...events.map((event) => event.durationMs));
+
+  let totalUs = 0;
+  for (const intervals of intervalsByThread.values()) {
+    intervals.sort((a, b) => a[0] - b[0]);
+    let [currentStart, currentEnd] = intervals[0];
+    for (const [startUs, endUs] of intervals.slice(1)) {
+      if (startUs <= currentEnd) currentEnd = Math.max(currentEnd, endUs);
+      else {
+        totalUs += currentEnd - currentStart;
+        currentStart = startUs;
+        currentEnd = endUs;
+      }
+    }
+    totalUs += currentEnd - currentStart;
+  }
+  return totalUs / 1000;
 }

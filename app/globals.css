@@ -122,6 +122,21 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .connect-form input::placeholder, .empty-connect input::placeholder { color: var(--subtle); }
 .connection-error { margin: 8px 0 0; color: var(--rose); font-size: 13px; }
 
+.measurement-card { display: grid; grid-template-columns: minmax(300px, .75fr) minmax(560px, 1.25fr); align-items: center; gap: 28px; margin-bottom: 16px; padding: 20px 22px; background: var(--surface); border: 1px solid var(--line); border-left: 4px solid var(--cyan); border-radius: 12px; box-shadow: var(--shadow); }
+.measurement-card.recording { border-left-color: var(--rose); background: linear-gradient(135deg, color-mix(in srgb, var(--rose) 5%, var(--surface)), var(--surface)); }
+.measurement-card.completed { border-left-color: var(--green); }
+.measurement-controls { min-width: 0; display: grid; grid-template-columns: minmax(190px, 1.3fr) minmax(150px, .7fr) auto; align-items: end; gap: 10px; }
+.measurement-controls label { min-width: 0; display: grid; gap: 7px; color: var(--muted); font-size: 12px; font-weight: 700; text-align: left; }
+.measurement-controls input, .measurement-controls select { width: 100%; min-width: 0; height: 43px; padding: 0 12px; color: var(--text); background: var(--surface-2); border: 1px solid var(--line-bright); border-radius: 7px; font: 12px var(--font-mono); }
+.measurement-controls.recording input, .measurement-controls.recording select { opacity: .7; }
+.measurement-action { min-width: 145px; display: grid; gap: 5px; }
+.measurement-action .button { width: 100%; }
+.measurement-action small { color: var(--subtle); font: 10px var(--font-mono); text-align: center; white-space: nowrap; }
+.button.recording-stop { color: #fff; background: var(--rose); border-color: var(--rose); font-weight: 800; }
+.empty-state .measurement-controls { width: min(860px, 92vw); margin: 4px 0 16px; padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
+.timeline-capture-status { grid-column: 2; color: var(--muted); font: 11px var(--font-mono); text-align: right; }
+.timeline-capture-status.warning { color: var(--amber); }
+
 .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
 .metric-card { min-height: 140px; padding: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
 .metric-card.critical { border-color: color-mix(in srgb, var(--rose) 32%, var(--line)); background: linear-gradient(145deg, color-mix(in srgb, var(--rose) 6%, var(--surface)), var(--surface) 65%); }
@@ -371,7 +386,10 @@ td.over { color: var(--rose); font-weight: 700; }
   .content-scroll { padding: 24px 16px; }
   .page-heading { align-items: flex-start; flex-direction: column; }
   .session-actions { width: 100%; overflow-x: auto; }
-  .vm-connect-card { grid-template-columns: 1fr; gap: 16px; }
+  .vm-connect-card, .measurement-card { grid-template-columns: 1fr; gap: 16px; }
+  .measurement-controls { grid-template-columns: 1fr 1fr; }
+  .measurement-action { grid-column: 1 / -1; }
+  .timeline-capture-status { grid-column: 1; text-align: left; }
   .frame-panel { height: 280px; }
   .legend { display: none; }
   .list-heading { align-items: flex-start; flex-direction: column; }
@@ -399,6 +417,8 @@ td.over { color: var(--rose); font-weight: 700; }
   .page-heading h1 { font-size: 27px; }
   .connect-form > div, .empty-connect { flex-direction: column; }
   .connect-form input, .empty-connect input { width: 100%; flex: none; }
+  .measurement-controls { grid-template-columns: 1fr; }
+  .measurement-action { grid-column: auto; }
   .analysis-layout { display: block; }
   .analysis-main { margin-bottom: 12px; }
   .detail-topline { padding: 14px; }

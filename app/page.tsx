@@ -9,10 +9,17 @@ import {
   useState,
 } from "react";
 import {
-  extractFrameTimelineEvents,
+  combinedTimelineDurationMs,
+  createTimelineIndex,
+  extractCpuHotspots,
+  extractCpuWindowProfile,
+  extractFrameTimelineEventsFromIndex,
   findSourceMatches,
   isSystemTimelineEvent,
+  mergeTimelineEventBatches,
   timelineEventOrigin,
+  type CpuHotspot,
+  type CpuStackSummary,
   type SourceFile,
   type TimelineEvent,
 } from "./jank-analysis";
@@ -29,10 +36,14 @@ type FrameRecord = {
   candidate: string;
   route: string;
   events: TimelineEvent[];
+  cpuHotspots?: CpuHotspot[];
+  cpuStacks?: CpuStackSummary[];
 };
 
 type ConnectionStatus = "disconnected" | "connecting" | "listening" | "error";
 type Theme = "light" | "dark";
+type CaptureMode = "measure" | "build" | "layout" | "paint" | "diagnose";
+type MeasurementStatus = "idle" | "preparing" | "recording" | "processing" | "completed";
 
 type VmMetadata = {
   app: string;
@@ -50,10 +61,28 @@ type BaselineSession = {
   frames: FrameRecord[];
 };
 
+type MeasurementSession = {
+  id: string;
+  scenario: string;
+  captureMode: CaptureMode;
+  startedAt: string;
+  endedAt?: string;
+  timelineEventCount?: number;
+  timelineTruncated?: boolean;
+  detailedJankCount?: number;
+};
+
 type SessionStats = {
   max: number;
   p95: number;
   p99: number;
+  uiP95: number;
+  uiP99: number;
+  rasterP95: number;
+  rasterP99: number;
+  uiJankCount: number;
+  rasterJankCount: number;
+  maxConsecutiveJank: number;
   jankCount: number;
   jankRate: number;
   worstFrame: FrameRecord | null;
@@ -65,6 +94,21 @@ const typeLabel: Record<JankType, string> = {
   raster: "RASTER JANK",
   both: "UI + RASTER",
 };
+
+const MAX_LIVE_TIMELINE_EVENTS = 500_000;
+const MAX_SESSION_FRAMES = 5_000;
+
+function isDiagnosticCaptureMode(mode: CaptureMode | undefined) {
+  return mode !== undefined && mode !== "measure";
+}
+
+function captureModeLabel(mode: CaptureMode | undefined) {
+  if (mode === "build") return "Widget Build 진단";
+  if (mode === "layout") return "Layout 진단";
+  if (mode === "paint") return "Paint/Raster 진단";
+  if (mode === "diagnose") return "통합 정밀 진단(이전 형식)";
+  return "실성능 측정";
+}
 
 function formatMs(value: number) {
   return `${value.toFixed(1)}ms`;
@@ -85,8 +129,16 @@ function percentile(values: number[], target: number) {
 
 function summarizeFrames(frames: FrameRecord[], budget: number): SessionStats {
   const analyzedFrames = frames.map((frame) => ({ ...frame, type: classify(frame.uiMs, frame.rasterMs, budget) }));
+  const uiValues = analyzedFrames.map((frame) => frame.uiMs);
+  const rasterValues = analyzedFrames.map((frame) => frame.rasterMs);
   const totals = analyzedFrames.map((frame) => Math.max(frame.uiMs, frame.rasterMs));
   const jank = analyzedFrames.filter((frame) => frame.type !== "smooth");
+  let consecutiveJank = 0;
+  let maxConsecutiveJank = 0;
+  for (const frame of analyzedFrames) {
+    consecutiveJank = frame.type === "smooth" ? 0 : consecutiveJank + 1;
+    maxConsecutiveJank = Math.max(maxConsecutiveJank, consecutiveJank);
+  }
   const worstFrame = analyzedFrames.reduce<FrameRecord | null>((worst, frame) => {
     if (!worst) return frame;
     return Math.max(frame.uiMs, frame.rasterMs) > Math.max(worst.uiMs, worst.rasterMs) ? frame : worst;
@@ -95,10 +147,39 @@ function summarizeFrames(frames: FrameRecord[], budget: number): SessionStats {
     max: Math.max(...totals, 0),
     p95: percentile(totals, 0.95),
     p99: percentile(totals, 0.99),
+    uiP95: percentile(uiValues, 0.95),
+    uiP99: percentile(uiValues, 0.99),
+    rasterP95: percentile(rasterValues, 0.95),
+    rasterP99: percentile(rasterValues, 0.99),
+    uiJankCount: analyzedFrames.filter((frame) => frame.uiMs > budget).length,
+    rasterJankCount: analyzedFrames.filter((frame) => frame.rasterMs > budget).length,
+    maxConsecutiveJank,
     jankCount: jank.length,
     jankRate: analyzedFrames.length ? (jank.length / analyzedFrames.length) * 100 : 0,
     worstFrame,
   };
+}
+
+function formatElapsed(milliseconds: number) {
+  return `${(milliseconds / 1000).toFixed(1)}초`;
+}
+
+function hasDetailedTimeline(frame: FrameRecord) {
+  return flattenEvents(frame.events).some((event) => !["Flutter.Frame", "UI build", "Raster"].includes(event.name));
+}
+
+function findJankSequences(frames: FrameRecord[], budget: number) {
+  const sequences: FrameRecord[][] = [];
+  let current: FrameRecord[] = [];
+  for (const frame of frames) {
+    if (classify(frame.uiMs, frame.rasterMs, budget) !== "smooth") current.push(frame);
+    else if (current.length) {
+      sequences.push(current);
+      current = [];
+    }
+  }
+  if (current.length) sequences.push(current);
+  return sequences.sort((a, b) => b.length - a.length || Math.max(...b.map((frame) => Math.max(frame.uiMs, frame.rasterMs))) - Math.max(...a.map((frame) => Math.max(frame.uiMs, frame.rasterMs))));
 }
 
 function buildAiAnalysisPrompt(frame: FrameRecord, budget: number, sourceFiles: SourceFile[], metadata: VmMetadata) {
@@ -110,7 +191,7 @@ function buildAiAnalysisPrompt(frame: FrameRecord, budget: number, sourceFiles: 
   const eventSummary = flattenEvents(frame.events)
     .sort((a, b) => b.durationMs - a.durationMs)
     .slice(0, 20)
-    .map((event) => `- ${event.name} [${event.phase} · ${timelineEventOrigin(event.name)}] 전체 ${event.durationMs.toFixed(2)}ms / 자체 ${event.selfMs.toFixed(2)}ms`)
+    .map((event) => `- ${event.name} [${event.phase} · ${timelineEventOrigin(event.name)} · ${event.threadRole ?? "unknown"} thread] 전체 ${event.durationMs.toFixed(2)}ms / 자체 ${event.selfMs.toFixed(2)}ms`)
     .join("\n");
   const sourceSummary = sourceMatches.length
     ? sourceMatches.map(({ eventName, match }) => `### ${eventName}\n- 위치: ${match.path}:${match.line}\n- 검색 결과: ${match.preview}\n\n\`\`\`dart\n${match.snippet}\n\`\`\``).join("\n\n")
@@ -143,11 +224,19 @@ ${candidates.length ? candidates.map((event, index) => `${index + 1}. ${event.na
 ## 연결된 소스 위치 후보
 ${sourceSummary}
 
+## 해당 프레임 CPU 샘플
+${frame.cpuHotspots?.length ? frame.cpuHotspots.map((entry) => `- ${entry.name} · exclusive ${entry.exclusiveSamples} · inclusive ${entry.inclusiveSamples} · ${entry.url}`).join("\n") : "해당 JANK 시간창에 CPU 샘플이 없거나 수집되지 않았습니다."}
+
+## 해당 프레임 CPU 호출 스택
+${frame.cpuStacks?.length ? frame.cpuStacks.map((stack) => `- ${stack.sampleCount} samples · ${stack.frames.join(" → ")}`).join("\n") : "해당 JANK 시간창에 보존된 CPU 호출 스택이 없습니다."}
+
 ## 분석 신뢰도 및 제한
 - 현재 route는 ${frame.route === "—" ? "수집되지 않았습니다. 특정 화면을 추정하지 마세요." : frame.route}
 - engine/framework 이벤트는 앱 Dart 소스 위치가 아니며 코드 수정 후보로 사용하지 마세요.
 - 위 앱 위젯 후보와 정확히 선언이 일치하는 소스가 없으면 저장소의 다른 화면을 임의로 검색하거나 수정하지 마세요.
 - 상위 원인 후보가 비어 있으면 이 데이터만으로 앱 코드 원인을 특정할 수 없습니다.
+- CPU 샘플과 호출 스택은 루트 isolate(UI/Dart 스레드) 기준이므로 Raster 스레드 작업의 직접 증거로 사용하지 마세요.
+- sigprocmask 등 libc 시그널 처리 프레임은 샘플링 프로파일러의 흔적일 수 있으며 실제 작업의 증거로 사용하지 마세요.
 
 ## 프레임 이벤트 요약
 ${eventSummary || "상세 이벤트가 없습니다."}
@@ -159,6 +248,110 @@ ${eventSummary || "상세 이벤트가 없습니다."}
 4. route 또는 앱 위젯 소스 근거가 없으면 코드를 수정하지 말고 필요한 추가 trace를 명시하세요. 수정 근거가 있으면 파일별 최소 diff를 제시하세요.
 5. 변경 후 동일 시나리오로 검증할 구체적인 절차와 기대 지표(UI, Raster, JANK rate, P95)를 제시하세요.
 6. 근거가 부족한 부분은 추가로 필요한 로그나 이벤트를 명시하고 단정하지 마세요.
+`;
+}
+
+function buildSessionAnalysisPrompt(
+  frames: FrameRecord[],
+  budget: number,
+  sourceFiles: SourceFile[],
+  metadata: VmMetadata,
+  session: MeasurementSession | null,
+  cpuHotspots: CpuHotspot[],
+) {
+  const stats = summarizeFrames(frames, budget);
+  const analyzedFrames = frames.map((frame) => ({ ...frame, type: classify(frame.uiMs, frame.rasterMs, budget) }));
+  const jankFrames = analyzedFrames
+    .filter((frame) => frame.type !== "smooth")
+    .sort((a, b) => Math.max(b.uiMs, b.rasterMs) - Math.max(a.uiMs, a.rasterMs));
+  const recurringCandidates = new Map<string, { frameCount: number; selfMs: number; inclusiveMs: number }>();
+
+  for (const frame of jankFrames) {
+    const eventsByName = new Map<string, TimelineEvent[]>();
+    for (const event of getCandidateEvents(frame, budget)) {
+      const events = eventsByName.get(event.name) ?? [];
+      events.push(event);
+      eventsByName.set(event.name, events);
+    }
+    for (const [name, events] of eventsByName) {
+      const current = recurringCandidates.get(name) ?? { frameCount: 0, selfMs: 0, inclusiveMs: 0 };
+      current.frameCount += 1;
+      current.selfMs += events.reduce((sum, event) => sum + event.selfMs, 0);
+      current.inclusiveMs += combinedTimelineDurationMs(events);
+      recurringCandidates.set(name, current);
+    }
+  }
+
+  const rankedCandidates = [...recurringCandidates.entries()]
+    .sort((a, b) => b[1].selfMs - a[1].selfMs)
+    .slice(0, 12);
+  const sourceMatches = rankedCandidates
+    .flatMap(([name]) => findSourceMatches(name, sourceFiles).slice(0, 1).map((match) => ({ name, match })))
+    .slice(0, 8);
+  const durationSeconds = session?.endedAt
+    ? Math.max(0, (new Date(session.endedAt).getTime() - new Date(session.startedAt).getTime()) / 1000)
+    : 0;
+  const jankSequences = findJankSequences(frames, budget).filter((sequence) => sequence.length > 1).slice(0, 10);
+  const detailedJankCount = jankFrames.filter(hasDetailedTimeline).length;
+
+  return `# Flutter JANK 녹화 세션 종합 분석 요청
+
+아래 데이터는 사용자가 수동으로 시작하고 종료한 하나의 시나리오 구간입니다. 사실과 추정을 구분하고, 세션 밖 화면이나 이벤트를 원인으로 추정하지 마세요.
+
+## 녹화 환경
+- 앱: ${metadata.app}
+- 디바이스/타깃: ${metadata.device}
+- 런타임: ${metadata.runtime}
+- 시나리오: ${session?.scenario || "미입력"}
+- 녹화 모드: ${session ? `${captureModeLabel(session.captureMode)}${isDiagnosticCaptureMode(session.captureMode) ? " · 추적 오버헤드 포함" : " · 상세 추적 비활성"}` : "수집 모드 정보 없음"}
+- 녹화 시간: ${durationSeconds.toFixed(1)}초
+- 프레임 예산: ${budget.toFixed(2)}ms
+- 수집 프레임: ${frames.length}개
+- 실시간 Timeline 이벤트: ${session?.timelineEventCount ?? 0}개${session?.timelineTruncated ? " · 저장 한도 초과로 일부 누락" : ""}
+- 상세 Timeline이 연결된 JANK: ${detailedJankCount}/${jankFrames.length}개
+
+## 세션 통계
+- 전체 JANK: ${stats.jankCount}개 / ${stats.jankRate.toFixed(2)}%
+- UI JANK: ${stats.uiJankCount}개
+- Raster JANK: ${stats.rasterJankCount}개
+- UI+RASTER 동시 JANK: ${analyzedFrames.filter((frame) => frame.type === "both").length}개 (위 UI/Raster 수에 각각 중복 포함)
+- 최대 연속 JANK: ${stats.maxConsecutiveJank}개
+- UI P95 / P99: ${stats.uiP95.toFixed(2)}ms / ${stats.uiP99.toFixed(2)}ms
+- Raster P95 / P99: ${stats.rasterP95.toFixed(2)}ms / ${stats.rasterP99.toFixed(2)}ms
+- Frame span P95 / P99 / Max: ${stats.p95.toFixed(2)}ms / ${stats.p99.toFixed(2)}ms / ${stats.max.toFixed(2)}ms
+
+## 느린 프레임
+${jankFrames.length ? jankFrames.slice(0, 20).map((frame) => `- #${frame.frameNumber} · ${typeLabel[frame.type]} · UI ${frame.uiMs.toFixed(2)}ms · Raster ${frame.rasterMs.toFixed(2)}ms · ${frame.candidate}${frame.cpuHotspots?.length ? ` · CPU top(개별 함수 순위, 호출 체인 아님) ${frame.cpuHotspots.slice(0, 3).map((entry) => entry.name).join(", ")}` : ""}${frame.cpuStacks?.[0] ? ` · stack ${frame.cpuStacks[0].frames.slice(0, 6).join(" → ")}` : ""}`).join("\n") : "- 예산을 초과한 프레임이 없습니다."}
+
+## 연속 JANK 구간
+${jankSequences.length ? jankSequences.map((sequence) => `- ${sequence.length}연속 · #${sequence[0].frameNumber}~#${sequence[sequence.length - 1].frameNumber} · 최대 ${Math.max(...sequence.map((frame) => Math.max(frame.uiMs, frame.rasterMs))).toFixed(2)}ms`).join("\n") : "- 2프레임 이상 연속된 JANK가 없습니다."}
+
+## 반복 앱 이벤트 후보
+${rankedCandidates.length ? rankedCandidates.map(([name, value]) => `- ${name}: ${value.frameCount}개 JANK 프레임 · self 합계 ${value.selfMs.toFixed(2)}ms · inclusive 합계 ${value.inclusiveMs.toFixed(2)}ms`).join("\n") : "- 정확히 식별된 앱 이벤트가 없습니다."}
+
+## CPU 샘플 상위 함수
+${cpuHotspots.length ? cpuHotspots.slice(0, 15).map((entry) => `- ${entry.name} · exclusive ${entry.exclusiveSamples} · inclusive ${entry.inclusiveSamples} · ${entry.url}`).join("\n") : "- CPU 샘플을 가져오지 못했거나 유효한 함수가 없습니다."}
+
+## 연결된 Dart 소스
+${sourceMatches.length ? sourceMatches.map(({ name, match }) => `- ${name}: ${match.path}:${match.line} · ${match.preview}`).join("\n") : "- 정확한 클래스 선언과 일치하는 소스가 없습니다."}
+
+## 분석 제한
+- 시나리오 이름은 사용자가 입력한 표식이며 실제 Navigator route가 아닙니다.
+- engine/framework 이벤트는 앱 소스 수정 후보로 사용하지 마세요.
+- 실성능 측정 모드에서는 정확한 시간 판정을 우선하며 위젯 상세 이벤트가 없을 수 있습니다.
+- Build/Layout/Paint 진단 모드의 시간은 추적 오버헤드를 포함하므로 실성능 측정 세션과 절대 시간으로 합산하지 마세요.
+- 반복 앱 이벤트와 CPU 샘플, 정확한 Dart 선언이 함께 지목할 때만 코드 원인 신뢰도를 높이세요.
+- CPU 샘플과 호출 스택은 루트 isolate(UI/Dart 스레드) 기준입니다. Raster 스레드와 백그라운드 isolate 작업은 포함되지 않으므로 RASTER JANK의 직접 원인으로 단정하지 마세요.
+- sigprocmask 등 libc 시그널 처리 프레임은 샘플링 프로파일러의 흔적일 수 있으며 실제 작업의 증거로 사용하지 마세요.
+- 긴 세션에서는 CPU 샘플 버퍼가 초반 구간을 덮어쓸 수 있어, 샘플이 없다는 것이 CPU 작업이 없었다는 의미는 아닙니다.
+
+## 요청 사항
+1. UI와 Raster 병목을 세션 통계로 먼저 판정하세요.
+2. 단발 JANK와 반복 JANK를 구분하고, 연속 JANK 구간을 설명하세요.
+3. inclusive/self duration으로 부모 컨테이너와 실제 작업 후보를 구분하세요.
+4. CPU 샘플과 Timeline 앱 이벤트가 서로 지지하는 후보만 높은 신뢰도로 제시하세요.
+5. 소스 근거가 없으면 코드를 추정하지 말고 다음 정밀 진단에 필요한 이벤트를 명시하세요.
+6. 수정 근거가 충분할 때만 화면 결과를 유지하는 최소 diff와 동일 시나리오 검증 기준을 제시하세요.
 `;
 }
 
@@ -226,6 +419,7 @@ function flutterFrameToRecord(data: JsonMap, fallbackFrameNumber: number): Frame
     phase: "build",
     durationMs: buildMs,
     selfMs: buildMs,
+    threadRole: "ui",
   };
   const rasterEvent: TimelineEvent = {
     id: `frame-${frameNumber}-raster`,
@@ -233,6 +427,7 @@ function flutterFrameToRecord(data: JsonMap, fallbackFrameNumber: number): Frame
     phase: "raster",
     durationMs: rasterMs,
     selfMs: rasterMs,
+    threadRole: "raster",
   };
 
   return {
@@ -289,9 +484,13 @@ function getCandidateEvents(frame: FrameRecord, budget: number) {
   return flattenEvents(frame.events)
     .filter((event) => {
       if (isSystemTimelineEvent(event.name)) return false;
-      if (classification === "ui") return event.phase !== "raster";
-      if (classification === "raster") return event.phase === "raster" || event.phase === "paint";
-      return true;
+      if (classification === "ui" || classification === "both") {
+        return event.threadRole !== "raster" && event.phase !== "raster";
+      }
+      if (classification === "raster") {
+        return event.threadRole !== "ui" && (event.phase === "raster" || event.phase === "paint");
+      }
+      return event.threadRole !== "raster";
     })
     .sort((a, b) => b.selfMs - a.selfMs);
 }
@@ -454,7 +653,6 @@ function FrameAnalysisModal({
   diagnostics,
   metadata,
   sourceFiles,
-  onToggleDiagnostics,
   onOpenSourcePicker,
   onClose,
 }: {
@@ -463,7 +661,6 @@ function FrameAnalysisModal({
   diagnostics: boolean;
   metadata: VmMetadata;
   sourceFiles: SourceFile[];
-  onToggleDiagnostics: () => void;
   onOpenSourcePicker: () => void;
   onClose: () => void;
 }) {
@@ -540,13 +737,29 @@ function FrameAnalysisModal({
                     <div className="widget-trace-callout">
                       <b>{diagnostics ? "앱 위젯 원인을 특정하지 못했습니다" : "위젯 이름 추적이 꺼져 있습니다"}</b>
                       <p>{diagnostics ? "현재 프레임에는 엔진·프레임워크 이벤트만 있습니다. 이 정보만으로 특정 화면을 추정하지 않습니다." : "FrameTiming에는 UI/Raster 합계만 있습니다. 실제 위젯을 찾으려면 상세 진단을 켜세요."}</p>
-                      {!diagnostics && <button className="button primary" type="button" onClick={onToggleDiagnostics}>위젯 추적 시작</button>}
+                      {!diagnostics && <p>새 녹화에서 Widget Build 진단 모드를 선택하면 위젯별 이벤트를 수집합니다.</p>}
                     </div>
                   )}
                 </section>
               </div>
 
               <SourceLocations events={causeCandidates} sourceFiles={sourceFiles} onOpenSourcePicker={onOpenSourcePicker} />
+
+              {frame.cpuHotspots?.length ? (
+                <section className="event-summary modal-events frame-cpu-samples">
+                  <div className="section-label"><span>이 프레임의 UI CPU 샘플</span><small>프레임 시간창 기준</small></div>
+                  <div className="event-summary-list">
+                    {frame.cpuHotspots.slice(0, 8).map((entry) => (
+                      <div className="event-summary-row" key={`${entry.name}-${entry.url}`}>
+                        <span className="phase-badge">CPU</span>
+                        <strong title={entry.url}>{entry.name}</strong>
+                        <span>inclusive {entry.inclusiveSamples}</span>
+                        <span>exclusive {entry.exclusiveSamples}</span>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              ) : null}
 
               <section className="hint-card modal-hint-card">
                 <div><span>!</span><b>{diagnosis.title}</b><small>자동 분석</small></div>
@@ -664,6 +877,65 @@ function SessionComparisonModal({
   );
 }
 
+function MeasurementControls({
+  connectionStatus,
+  status,
+  scenario,
+  captureMode,
+  frameCount,
+  elapsedMs,
+  onScenarioChange,
+  onCaptureModeChange,
+  onStart,
+  onStop,
+}: {
+  connectionStatus: ConnectionStatus;
+  status: MeasurementStatus;
+  scenario: string;
+  captureMode: CaptureMode;
+  frameCount: number;
+  elapsedMs: number;
+  onScenarioChange: (value: string) => void;
+  onCaptureModeChange: (value: CaptureMode) => void;
+  onStart: () => void;
+  onStop: () => void;
+}) {
+  const isRecording = status === "recording";
+  const isProcessing = status === "preparing" || status === "processing";
+  return (
+    <div className={`measurement-controls ${isRecording ? "recording" : ""}`}>
+      <label>
+        <span>측정 시나리오</span>
+        <input
+          value={scenario}
+          onChange={(event) => onScenarioChange(event.target.value)}
+          placeholder="예: HomeScreen에서 페이지 조회"
+          disabled={isRecording || isProcessing}
+        />
+      </label>
+      <label>
+        <span>녹화 모드</span>
+        <select value={captureMode} onChange={(event) => onCaptureModeChange(event.target.value as CaptureMode)} disabled={isRecording || isProcessing}>
+          <option value="measure">실성능 측정</option>
+          <option value="build">Widget Build 진단</option>
+          <option value="layout">Layout 진단</option>
+          <option value="paint">Paint/Raster 진단</option>
+        </select>
+      </label>
+      <div className="measurement-action">
+        {isRecording ? (
+          <button type="button" className="button recording-stop" onClick={onStop}><Icon>■</Icon>녹화 종료</button>
+        ) : (
+          <button type="button" className="button primary" onClick={onStart} disabled={connectionStatus !== "listening" || isProcessing}>
+            <Icon>●</Icon>{status === "preparing" ? "측정 준비 중…" : status === "processing" ? "분석 정리 중…" : "측정 시작"}
+          </button>
+        )}
+        <small>{isRecording ? `${formatElapsed(elapsedMs)} · ${frameCount} frames` : status === "completed" ? `${frameCount} frames 분석 완료` : "시작 이후 프레임만 저장합니다."}</small>
+      </div>
+    </div>
+  );
+}
+
 export default function Home() {
   const [frames, setFrames] = useState<FrameRecord[]>([]);
   const [selectedFrameNumber, setSelectedFrameNumber] = useState(0);
@@ -673,6 +945,14 @@ export default function Home() {
   const [shaderOnly, setShaderOnly] = useState(false);
   const [paused, setPaused] = useState(false);
   const [diagnostics, setDiagnostics] = useState(false);
+  const [captureMode, setCaptureMode] = useState<CaptureMode>("measure");
+  const [measurementStatus, setMeasurementStatus] = useState<MeasurementStatus>("idle");
+  const [measurementSession, setMeasurementSession] = useState<MeasurementSession | null>(null);
+  const [measurementScenario, setMeasurementScenario] = useState("");
+  const [recordingElapsedMs, setRecordingElapsedMs] = useState(0);
+  const [cpuHotspots, setCpuHotspots] = useState<CpuHotspot[]>([]);
+  const [timelineEventCount, setTimelineEventCount] = useState(0);
+  const [timelineTruncated, setTimelineTruncated] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("disconnected");
   const [connectionError, setConnectionError] = useState("");
   const [vmServiceUri, setVmServiceUri] = useState("");
@@ -694,8 +974,14 @@ export default function Home() {
   const frameNumberRef = useRef(1);
   const pausedRef = useRef(false);
   const diagnosticsRef = useRef(false);
+  const recordingRef = useRef(false);
   const budgetRef = useRef(16.67);
   const liveFrameReceivedRef = useRef(false);
+  const framesRef = useRef<FrameRecord[]>([]);
+  const frameWindowsRef = useRef(new Map<number, { startUs: number; elapsedUs: number }>());
+  const timelineEventBlocksRef = useRef<unknown[][]>([]);
+  const timelineEventCountRef = useRef(0);
+  const timelineTruncatedRef = useRef(false);
   const themeReadyRef = useRef(false);
   const isolateIdRef = useRef("");
   const rpcRef = useRef<((method: string, params?: JsonMap) => Promise<JsonMap>) | null>(null);
@@ -741,6 +1027,7 @@ export default function Home() {
   const stats = useMemo(() => {
     return summarizeFrames(frames, budget);
   }, [frames, budget]);
+  const measurementBusy = measurementStatus === "preparing" || measurementStatus === "recording" || measurementStatus === "processing";
 
   useEffect(() => {
     const animationFrame = window.requestAnimationFrame(() => {
@@ -775,6 +1062,15 @@ export default function Home() {
     budgetRef.current = budget;
   }, [budget]);
 
+  useEffect(() => {
+    if (measurementStatus !== "recording" || !measurementSession) return;
+    const startedAtMs = new Date(measurementSession.startedAt).getTime();
+    const updateElapsed = () => setRecordingElapsedMs(Date.now() - startedAtMs);
+    updateElapsed();
+    const interval = window.setInterval(updateElapsed, 250);
+    return () => window.clearInterval(interval);
+  }, [measurementSession, measurementStatus]);
+
   useEffect(() => () => socketRef.current?.close(), []);
 
   useEffect(() => {
@@ -783,7 +1079,17 @@ export default function Home() {
     return () => window.clearTimeout(timeout);
   }, [toast]);
 
-  const disconnectVmService = useCallback(() => {
+  const disconnectVmService = useCallback(async () => {
+    recordingRef.current = false;
+    const rpc = rpcRef.current;
+    const isolateId = isolateIdRef.current;
+    if (rpc && isolateId && diagnosticsRef.current) {
+      await Promise.allSettled([
+        rpc("ext.flutter.profileWidgetBuilds", { isolateId, enabled: "false" }),
+        rpc("ext.flutter.profileRenderObjectLayouts", { isolateId, enabled: "false" }),
+        rpc("ext.flutter.profileRenderObjectPaints", { isolateId, enabled: "false" }),
+      ]);
+    }
     socketRef.current?.close();
     socketRef.current = null;
     pendingRpcRef.current.forEach(({ reject }) => reject(new Error("VM Service 연결이 종료되었습니다.")));
@@ -792,41 +1098,17 @@ export default function Home() {
     isolateIdRef.current = "";
     diagnosticsRef.current = false;
     setDiagnostics(false);
+    setMeasurementStatus((current) => current === "preparing" || current === "recording" || current === "processing"
+      ? framesRef.current.length ? "completed" : "idle"
+      : current);
+    setMeasurementSession((current) => current && !current.endedAt ? {
+      ...current,
+      endedAt: new Date().toISOString(),
+      timelineEventCount: timelineEventCountRef.current,
+      timelineTruncated: timelineTruncatedRef.current,
+    } : current);
     setConnectionStatus("disconnected");
   }, []);
-
-  const toggleDiagnostics = useCallback(async () => {
-    const rpc = rpcRef.current;
-    const isolateId = isolateIdRef.current;
-    if (!rpc || !isolateId || connectionStatus !== "listening") {
-      setToast("먼저 실행 중인 Flutter 앱을 연결하세요.");
-      return;
-    }
-
-    const enabled = !diagnostics;
-    try {
-      await Promise.all([
-        rpc("ext.flutter.profileWidgetBuilds", { isolateId, enabled: String(enabled) }),
-        rpc("ext.flutter.profileRenderObjectLayouts", { isolateId, enabled: String(enabled) }),
-        rpc("ext.flutter.profileRenderObjectPaints", { isolateId, enabled: String(enabled) }),
-      ]);
-      await rpc("clearVMTimeline");
-      diagnosticsRef.current = enabled;
-      setDiagnostics(enabled);
-      setToast(enabled
-        ? "위젯 Build · Layout · Paint 추적을 시작했습니다. 앱을 다시 조작하세요."
-        : "상세 위젯 추적을 종료했습니다.");
-    } catch (error) {
-      await Promise.allSettled([
-        rpc("ext.flutter.profileWidgetBuilds", { isolateId, enabled: "false" }),
-        rpc("ext.flutter.profileRenderObjectLayouts", { isolateId, enabled: "false" }),
-        rpc("ext.flutter.profileRenderObjectPaints", { isolateId, enabled: "false" }),
-      ]);
-      diagnosticsRef.current = false;
-      setDiagnostics(false);
-      setToast(error instanceof Error ? error.message : "이 Flutter 버전에서는 상세 추적을 사용할 수 없습니다.");
-    }
-  }, [connectionStatus, diagnostics]);
 
   const connectVmService = useCallback(() => {
     let webSocketUrl: string;
@@ -844,6 +1126,7 @@ export default function Home() {
     diagnosticsRef.current = false;
     setDiagnostics(false);
     liveFrameReceivedRef.current = false;
+    recordingRef.current = false;
     const socket = new WebSocket(webSocketUrl);
     socketRef.current = socket;
 
@@ -858,7 +1141,8 @@ export default function Home() {
       setFrames((current) => {
         const next = liveFrameReceivedRef.current ? [...current, frame] : [frame];
         liveFrameReceivedRef.current = true;
-        return next.slice(-1000);
+        framesRef.current = next.slice(-MAX_SESSION_FRAMES);
+        return framesRef.current;
       });
       setSelectedFrameNumber(frame.frameNumber);
       setSessionSource("live");
@@ -876,35 +1160,39 @@ export default function Home() {
           return;
         }
 
-        if (payload.method !== "streamNotify" || pausedRef.current) return;
+        if (payload.method !== "streamNotify" || pausedRef.current || !recordingRef.current) return;
         const params = readObject(payload.params);
-        if (params.streamId !== "Extension") return;
         const event = readObject(params.event);
+        if (params.streamId === "Timeline") {
+          if (event.kind !== "TimelineEvents" || !Array.isArray(event.timelineEvents)) return;
+          const remaining = MAX_LIVE_TIMELINE_EVENTS - timelineEventCountRef.current;
+          if (remaining <= 0) {
+            if (!timelineTruncatedRef.current) {
+              timelineTruncatedRef.current = true;
+              setTimelineTruncated(true);
+            }
+            return;
+          }
+          const nextEvents = event.timelineEvents.slice(0, remaining);
+          if (nextEvents.length) timelineEventBlocksRef.current.push(nextEvents);
+          timelineEventCountRef.current += nextEvents.length;
+          setTimelineEventCount(timelineEventCountRef.current);
+          if (nextEvents.length < event.timelineEvents.length) {
+            timelineTruncatedRef.current = true;
+            setTimelineTruncated(true);
+          }
+          return;
+        }
+        if (params.streamId !== "Extension") return;
         if (event.extensionKind !== "Flutter.Frame") return;
         const frameData = readObject(event.extensionData);
         const frame = flutterFrameToRecord(frameData, frameNumberRef.current++);
         if (!frame) return;
+        frameWindowsRef.current.set(frame.frameNumber, {
+          startUs: readNumber(frameData.startTime),
+          elapsedUs: readNumber(frameData.elapsed),
+        });
         appendFrame(frame);
-
-        if (diagnosticsRef.current && (frame.uiMs > budgetRef.current || frame.rasterMs > budgetRef.current)) {
-          void rpc("getVMTimeline").then((timeline) => {
-            const traceEvents = timeline.traceEvents;
-            if (!Array.isArray(traceEvents)) return;
-            const detailedEvents = extractFrameTimelineEvents(
-              traceEvents,
-              readNumber(frameData.startTime),
-              readNumber(frameData.elapsed),
-            );
-            if (!detailedEvents.length) return;
-            const detailedFrame = { ...frame, events: detailedEvents };
-            const primaryCandidate = getCandidateEvents(detailedFrame, budgetRef.current)[0];
-            setFrames((current) => current.map((currentFrame) => currentFrame.frameNumber === frame.frameNumber
-              ? { ...currentFrame, candidate: primaryCandidate?.name ?? "앱 위젯 원인 미확인", events: detailedEvents }
-              : currentFrame));
-          }).catch(() => {
-            // Frame-level metrics remain available if the detailed snapshot is unavailable.
-          });
-        }
       } catch {
         // Unknown VM event schemas are ignored while the stream remains active.
       }
@@ -929,27 +1217,15 @@ export default function Home() {
           rpc("streamListen", { streamId: "Extension" }),
           rpc("streamListen", { streamId: "Timeline" }),
         ]);
-        const tracingResults = await Promise.allSettled([
-          rpc("ext.flutter.profileWidgetBuilds", { isolateId: firstIsolateId, enabled: "true" }),
-          rpc("ext.flutter.profileRenderObjectLayouts", { isolateId: firstIsolateId, enabled: "true" }),
-          rpc("ext.flutter.profileRenderObjectPaints", { isolateId: firstIsolateId, enabled: "true" }),
+        await Promise.allSettled([
+          rpc("ext.flutter.profileWidgetBuilds", { isolateId: firstIsolateId, enabled: "false" }),
+          rpc("ext.flutter.profileRenderObjectLayouts", { isolateId: firstIsolateId, enabled: "false" }),
+          rpc("ext.flutter.profileRenderObjectPaints", { isolateId: firstIsolateId, enabled: "false" }),
         ]);
-        const tracingEnabled = tracingResults.every((result) => result.status === "fulfilled");
-        if (tracingEnabled) {
-          await rpc("clearVMTimeline").catch(() => undefined);
-          diagnosticsRef.current = true;
-          setDiagnostics(true);
-        } else {
-          await Promise.allSettled([
-            rpc("ext.flutter.profileWidgetBuilds", { isolateId: firstIsolateId, enabled: "false" }),
-            rpc("ext.flutter.profileRenderObjectLayouts", { isolateId: firstIsolateId, enabled: "false" }),
-            rpc("ext.flutter.profileRenderObjectPaints", { isolateId: firstIsolateId, enabled: "false" }),
-          ]);
-        }
+        diagnosticsRef.current = false;
+        setDiagnostics(false);
         setConnectionStatus("listening");
-        setToast(tracingEnabled
-          ? "연결했습니다. 위젯 Build · Layout · Paint 추적을 자동으로 시작했습니다."
-          : "연결했습니다. 이 Flutter 버전에서는 위젯 상세 추적을 사용할 수 없습니다.");
+        setToast("연결했습니다. 시나리오를 준비한 뒤 측정을 시작하세요.");
       } catch (error) {
         setConnectionError(error instanceof Error ? error.message : "Flutter 프레임 스트림을 시작하지 못했습니다.");
         setConnectionStatus("error");
@@ -964,10 +1240,203 @@ export default function Home() {
 
     socket.addEventListener("close", () => {
       if (socketRef.current !== socket) return;
+      recordingRef.current = false;
+      pendingRpcRef.current.forEach(({ reject }) => reject(new Error("VM Service 연결이 종료되었습니다.")));
+      pendingRpcRef.current.clear();
+      rpcRef.current = null;
+      isolateIdRef.current = "";
+      diagnosticsRef.current = false;
+      setDiagnostics(false);
+      setMeasurementStatus((current) => current === "preparing" || current === "recording" || current === "processing"
+        ? framesRef.current.length ? "completed" : "idle"
+        : current);
+      setMeasurementSession((current) => current && !current.endedAt ? {
+        ...current,
+        endedAt: new Date().toISOString(),
+        timelineEventCount: timelineEventCountRef.current,
+        timelineTruncated: timelineTruncatedRef.current,
+      } : current);
       setConnectionStatus((current) => current === "error" ? "error" : "disconnected");
       socketRef.current = null;
     });
   }, [vmServiceUri]);
+
+  const startMeasurement = useCallback(async () => {
+    const rpc = rpcRef.current;
+    if (!rpc || connectionStatus !== "listening") {
+      setToast("먼저 실행 중인 Flutter 앱을 연결하세요.");
+      return;
+    }
+    setMeasurementStatus("preparing");
+
+    let isolateId = isolateIdRef.current;
+    try {
+      // 연결 이후 앱이 재시작(콜드스타트)됐거나 연결 시점에 isolate가 아직 준비되지 않았으면
+      // 기존 참조가 무효라 진단 플래그 적용과 CPU 샘플 수집이 조용히 실패한다.
+      // 측정 시작 시점의 isolate를 다시 조회해 사용한다.
+      const vm = await rpc("getVM");
+      const isolateRefs = Array.isArray(vm.isolates) ? vm.isolates.map(readObject) : [];
+      const freshIsolateId = String(isolateRefs[0]?.id ?? "");
+      if (freshIsolateId) {
+        isolateId = freshIsolateId;
+        isolateIdRef.current = freshIsolateId;
+      }
+      if (!isolateId) {
+        throw new Error("Flutter isolate를 찾지 못했습니다. 앱이 실행 중인지 확인한 뒤 다시 시도하세요.");
+      }
+      await Promise.allSettled([
+        rpc("ext.flutter.profileWidgetBuilds", { isolateId, enabled: "false" }),
+        rpc("ext.flutter.profileRenderObjectLayouts", { isolateId, enabled: "false" }),
+        rpc("ext.flutter.profileRenderObjectPaints", { isolateId, enabled: "false" }),
+      ]);
+      if (isDiagnosticCaptureMode(captureMode)) {
+        const tracingRequests: Promise<JsonMap>[] = [];
+        if (captureMode === "build" || captureMode === "diagnose") tracingRequests.push(rpc("ext.flutter.profileWidgetBuilds", { isolateId, enabled: "true" }));
+        if (captureMode === "layout" || captureMode === "diagnose") tracingRequests.push(rpc("ext.flutter.profileRenderObjectLayouts", { isolateId, enabled: "true" }));
+        if (captureMode === "paint" || captureMode === "diagnose") tracingRequests.push(rpc("ext.flutter.profileRenderObjectPaints", { isolateId, enabled: "true" }));
+        await Promise.all(tracingRequests);
+        diagnosticsRef.current = true;
+        setDiagnostics(true);
+      } else {
+        diagnosticsRef.current = false;
+        setDiagnostics(false);
+      }
+      await Promise.allSettled([
+        rpc("clearVMTimeline"),
+        rpc("clearCpuSamples", { isolateId }),
+      ]);
+    } catch (error) {
+      await Promise.allSettled([
+        rpc("ext.flutter.profileWidgetBuilds", { isolateId, enabled: "false" }),
+        rpc("ext.flutter.profileRenderObjectLayouts", { isolateId, enabled: "false" }),
+        rpc("ext.flutter.profileRenderObjectPaints", { isolateId, enabled: "false" }),
+      ]);
+      diagnosticsRef.current = false;
+      setDiagnostics(false);
+      setMeasurementStatus(framesRef.current.length ? "completed" : "idle");
+      setToast(error instanceof Error ? error.message : "이 Flutter 버전에서는 정밀 진단을 시작할 수 없습니다.");
+      return;
+    }
+
+    const startedAt = new Date().toISOString();
+    const session: MeasurementSession = {
+      id: `measurement-${startedAt}`,
+      scenario: measurementScenario.trim() || "이름 없는 시나리오",
+      captureMode,
+      startedAt,
+    };
+    framesRef.current = [];
+    frameWindowsRef.current.clear();
+    timelineEventBlocksRef.current = [];
+    timelineEventCountRef.current = 0;
+    timelineTruncatedRef.current = false;
+    liveFrameReceivedRef.current = false;
+    recordingRef.current = true;
+    pausedRef.current = false;
+    setPaused(false);
+    setFrames([]);
+    setSelectedFrameNumber(0);
+    setModalFrameNumber(null);
+    setShowFrameModal(false);
+    setShowComparison(false);
+    setCpuHotspots([]);
+    setTimelineEventCount(0);
+    setTimelineTruncated(false);
+    setRecordingElapsedMs(0);
+    setMeasurementSession(session);
+    setMeasurementStatus("recording");
+    setSessionSource("live");
+    setToast(isDiagnosticCaptureMode(captureMode)
+      ? `${captureModeLabel(captureMode)} 녹화를 시작했습니다. 같은 시나리오를 재현하세요.`
+      : "실성능 측정을 시작했습니다. 지금부터의 프레임만 저장합니다.");
+  }, [captureMode, connectionStatus, measurementScenario]);
+
+  const stopMeasurement = useCallback(async () => {
+    if (!recordingRef.current) return;
+    recordingRef.current = false;
+    setMeasurementStatus("processing");
+
+    const rpc = rpcRef.current;
+    const isolateId = isolateIdRef.current;
+    const capturedFrames = framesRef.current;
+    const windows = [...frameWindowsRef.current.values()].filter((window) => window.startUs > 0 && window.elapsedUs > 0);
+    const timeOriginMicros = windows.length ? Math.min(...windows.map((window) => window.startUs)) : 0;
+    const timeEndMicros = windows.length ? Math.max(...windows.map((window) => window.startUs + window.elapsedUs)) : 0;
+
+    let enrichedFrames = capturedFrames;
+    let nextCpuHotspots: CpuHotspot[] = [];
+    let cpuPayload: JsonMap = {};
+    let timelineSnapshot: unknown[] = [];
+    if (rpc) {
+      const [timelineResult, cpuResult] = await Promise.allSettled([
+        rpc("getVMTimeline"),
+        isolateId && timeOriginMicros > 0 && timeEndMicros > timeOriginMicros
+          ? rpc("getCpuSamples", {
+            isolateId,
+            timeOriginMicros,
+            timeExtentMicros: timeEndMicros - timeOriginMicros,
+          })
+          : Promise.resolve({}),
+      ]);
+
+      if (timelineResult.status === "fulfilled" && Array.isArray(timelineResult.value.traceEvents)) timelineSnapshot = timelineResult.value.traceEvents;
+      if (cpuResult.status === "fulfilled") {
+        cpuPayload = cpuResult.value;
+        nextCpuHotspots = extractCpuHotspots(cpuPayload);
+      }
+
+      if (diagnosticsRef.current && isolateId) {
+        await Promise.allSettled([
+          rpc("ext.flutter.profileWidgetBuilds", { isolateId, enabled: "false" }),
+          rpc("ext.flutter.profileRenderObjectLayouts", { isolateId, enabled: "false" }),
+          rpc("ext.flutter.profileRenderObjectPaints", { isolateId, enabled: "false" }),
+        ]);
+      }
+    }
+
+    const mergedTimelineEvents = mergeTimelineEventBatches([...timelineEventBlocksRef.current, timelineSnapshot]);
+    const timelineIndex = createTimelineIndex(mergedTimelineEvents);
+    enrichedFrames = capturedFrames.map((frame) => {
+      if (frame.uiMs <= budgetRef.current && frame.rasterMs <= budgetRef.current) return frame;
+      const window = frameWindowsRef.current.get(frame.frameNumber);
+      if (!window?.startUs || !window.elapsedUs) return frame;
+      const detailedEvents = extractFrameTimelineEventsFromIndex(timelineIndex, window.startUs, window.elapsedUs);
+      const perFrameCpuProfile = extractCpuWindowProfile(cpuPayload, window.startUs, window.startUs + window.elapsedUs);
+      if (!detailedEvents.length && !perFrameCpuProfile.hotspots.length && !perFrameCpuProfile.stacks.length) return frame;
+      const detailedFrame = {
+        ...frame,
+        events: detailedEvents.length ? detailedEvents : frame.events,
+        cpuHotspots: perFrameCpuProfile.hotspots,
+        cpuStacks: perFrameCpuProfile.stacks,
+      };
+      const primaryCandidate = getCandidateEvents(detailedFrame, budgetRef.current)[0];
+      return {
+        ...detailedFrame,
+        candidate: primaryCandidate?.name ?? "앱 위젯 원인 미확인",
+      };
+    });
+    const detailedJankCount = enrichedFrames.filter((frame) => classify(frame.uiMs, frame.rasterMs, budgetRef.current) !== "smooth" && hasDetailedTimeline(frame)).length;
+
+    diagnosticsRef.current = false;
+    setDiagnostics(false);
+    framesRef.current = enrichedFrames;
+    setFrames(enrichedFrames);
+    setCpuHotspots(nextCpuHotspots);
+    setTimelineEventCount(mergedTimelineEvents.length);
+    setTimelineTruncated(timelineTruncatedRef.current);
+    setSelectedFrameNumber(enrichedFrames[enrichedFrames.length - 1]?.frameNumber ?? 0);
+    setMeasurementSession((current) => current ? {
+      ...current,
+      endedAt: new Date().toISOString(),
+      timelineEventCount: mergedTimelineEvents.length,
+      timelineTruncated: timelineTruncatedRef.current,
+      detailedJankCount,
+    } : current);
+    setMeasurementStatus("completed");
+    setToast(enrichedFrames.length
+      ? `${enrichedFrames.length}개 프레임의 녹화를 종료하고 Timeline · CPU 분석을 정리했습니다.`
+      : "녹화 구간에 수집된 프레임이 없습니다. 앱을 조작한 뒤 다시 측정하세요.");
+  }, []);
 
   const toggleFilter = (type: JankType) => {
     setFilters((current) => {
@@ -1025,6 +1494,10 @@ export default function Home() {
       setToast("기준선으로 저장할 프레임이 없습니다.");
       return;
     }
+    if (isDiagnosticCaptureMode(measurementSession?.captureMode)) {
+      setToast("정밀 진단 세션은 추적 오버헤드가 있어 기준선으로 저장할 수 없습니다.");
+      return;
+    }
     setBaselineSession({ createdAt: new Date().toISOString(), budget, frames });
     setToast(`${frames.length}개 프레임을 개선 전 기준선으로 저장했습니다.`);
   };
@@ -1039,8 +1512,10 @@ export default function Home() {
         mode: "profile",
         source: sessionSource,
         frameBudgetMs: budget,
-        tracingEnabled: diagnostics,
+        tracingEnabled: isDiagnosticCaptureMode(measurementSession?.captureMode),
       },
+      measurement: measurementSession,
+      cpuHotspots,
       frames,
       baseline: baselineSession,
     };
@@ -1058,12 +1533,22 @@ export default function Home() {
     const file = event.target.files?.[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text()) as { frames?: FrameRecord[]; baseline?: BaselineSession | null } | FrameRecord[];
+      const parsed = JSON.parse(await file.text()) as { frames?: FrameRecord[]; baseline?: BaselineSession | null; measurement?: MeasurementSession | null; cpuHotspots?: CpuHotspot[] } | FrameRecord[];
       const imported = Array.isArray(parsed) ? parsed : parsed.frames;
       if (!Array.isArray(imported) || imported.length === 0) throw new Error("invalid frames");
+      framesRef.current = imported;
       setFrames(imported);
       if (!Array.isArray(parsed) && parsed.baseline?.frames?.length) setBaselineSession(parsed.baseline);
+      if (!Array.isArray(parsed)) {
+        setMeasurementSession(parsed.measurement ?? null);
+        setMeasurementScenario(parsed.measurement?.scenario ?? "");
+        setCaptureMode(parsed.measurement?.captureMode === "diagnose" ? "build" : parsed.measurement?.captureMode ?? "measure");
+        setCpuHotspots(Array.isArray(parsed.cpuHotspots) ? parsed.cpuHotspots : []);
+        setTimelineEventCount(parsed.measurement?.timelineEventCount ?? 0);
+        setTimelineTruncated(parsed.measurement?.timelineTruncated ?? false);
+      }
       setSelectedFrameNumber(imported[imported.length - 1].frameNumber);
+      setMeasurementStatus("completed");
       setSessionSource("import");
       setToast(`${imported.length}개 프레임${!Array.isArray(parsed) && parsed.baseline?.frames?.length ? "과 기준선" : ""}을 불러왔습니다.`);
     } catch {
@@ -1074,10 +1559,40 @@ export default function Home() {
   };
 
   const clearFrames = () => {
+    const clearedFrameCount = frames.length;
+    recordingRef.current = false;
+    framesRef.current = [];
+    frameWindowsRef.current.clear();
+    timelineEventBlocksRef.current = [];
+    timelineEventCountRef.current = 0;
+    timelineTruncatedRef.current = false;
     setFrames([]);
+    setSelectedFrameNumber(0);
     setModalFrameNumber(null);
     setShowFrameModal(false);
-    setToast("현재 세션 화면을 비웠습니다.");
+    setShowComparison(false);
+    setMeasurementStatus("idle");
+    setMeasurementSession(null);
+    setCpuHotspots([]);
+    setTimelineEventCount(0);
+    setTimelineTruncated(false);
+    setRecordingElapsedMs(0);
+    liveFrameReceivedRef.current = false;
+    setSessionSource(connectionStatus === "listening" ? "live" : "idle");
+    setToast(`누적된 ${clearedFrameCount}개 프레임을 모두 비웠습니다.`);
+  };
+
+  const copySessionAnalysis = async () => {
+    if (!frames.length || measurementBusy) {
+      setToast("녹화를 종료한 뒤 세션 분석을 복사하세요.");
+      return;
+    }
+    try {
+      await copyToClipboard(buildSessionAnalysisPrompt(frames, budget, sourceFiles, vmMetadata, measurementSession, cpuHotspots));
+      setToast("녹화 세션 종합 분석 내용을 복사했습니다.");
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "세션 분석을 복사하지 못했습니다.");
+    }
   };
 
   const selectFrame = (frame: FrameRecord) => {
@@ -1090,17 +1605,31 @@ export default function Home() {
     return (
       <main className="empty-state">
         <ProductMark />
-        <h1>{connectionStatus === "listening" ? "프레임을 기다리고 있습니다" : "Flutter 앱을 연결하세요"}</h1>
-        <p>{connectionStatus === "listening" ? "Flutter.Frame 스트림에 연결되었습니다. 앱을 스크롤하거나 화면을 전환하면 수집된 프레임이 표시됩니다." : "연결 전에는 성능 데이터가 표시되지 않습니다."}</p>
+        <h1>{connectionStatus === "listening" ? measurementStatus === "recording" ? "측정 중입니다" : "측정을 시작하세요" : "Flutter 앱을 연결하세요"}</h1>
+        <p>{connectionStatus === "listening" ? measurementStatus === "recording" ? "지금 문제 동작을 재현한 뒤 녹화를 종료하세요." : "연결만으로는 프레임을 저장하지 않습니다. 시나리오를 정하고 수동으로 시작하세요." : "연결 전에는 성능 데이터가 표시되지 않습니다."}</p>
         <div className="empty-connect">
           <input value={vmServiceUri} onChange={(event) => setVmServiceUri(event.target.value)} placeholder="http://127.0.0.1:12345/auth-token=/" aria-label="Flutter VM Service URL" />
           {connectionStatus === "listening" ? (
-            <button className="button disconnect" onClick={disconnectVmService}>연결 해제</button>
+            <button className="button disconnect" onClick={disconnectVmService} disabled={measurementBusy}>연결 해제</button>
           ) : (
             <button className="button primary" onClick={connectVmService} disabled={connectionStatus === "connecting"}>{connectionStatus === "connecting" ? "연결 중…" : "연결"}</button>
           )}
         </div>
         {connectionError && <p className="connection-error" role="alert">{connectionError}</p>}
+        {connectionStatus === "listening" && (
+          <MeasurementControls
+            connectionStatus={connectionStatus}
+            status={measurementStatus}
+            scenario={measurementScenario}
+            captureMode={captureMode}
+            frameCount={frames.length}
+            elapsedMs={recordingElapsedMs}
+            onScenarioChange={setMeasurementScenario}
+            onCaptureModeChange={setCaptureMode}
+            onStart={startMeasurement}
+            onStop={stopMeasurement}
+          />
+        )}
         <div className="empty-actions">
           <button className="button" onClick={() => fileInput.current?.click()}>JSON 가져오기</button>
           <button className="button" onClick={() => setTheme((current) => current === "light" ? "dark" : "light")}>{theme === "light" ? "다크 모드" : "라이트 모드"}</button>
@@ -1119,14 +1648,14 @@ export default function Home() {
             <div><b>Flutter JANK</b><span>LOCAL OBSERVATORY</span></div>
           </div>
           <div className="connection-details">
-            <button className="connection-pill" onClick={connectionStatus === "listening" ? disconnectVmService : connectVmService}>
+            <button className="connection-pill" onClick={connectionStatus === "listening" ? disconnectVmService : connectVmService} disabled={measurementBusy}>
               <i className={connectionStatus === "listening" ? "online" : connectionStatus === "connecting" ? "pending" : "offline"} />
-              {connectionStatus === "listening" ? "프레임 수집 중" : connectionStatus === "connecting" ? "연결 중…" : "연결 안 됨"}
+              {connectionStatus === "listening" ? measurementStatus === "recording" ? "녹화 중" : "앱 연결됨" : connectionStatus === "connecting" ? "연결 중…" : "연결 안 됨"}
             </button>
             <span className="meta-item"><b>APP</b> {vmMetadata.app}</span>
             <span className="meta-item"><b>TARGET</b> {vmMetadata.device}</span>
             <span className="meta-item"><b>RUNTIME</b> {vmMetadata.runtime}</span>
-            <span className="mode-chip">{sessionSource === "idle" ? "NO SESSION" : sessionSource === "import" ? "IMPORTED" : "LIVE PROFILE"}</span>
+            <span className="mode-chip">{measurementStatus === "recording" ? isDiagnosticCaptureMode(captureMode) ? "DIAGNOSING" : "MEASURING" : sessionSource === "idle" ? "NO SESSION" : sessionSource === "import" ? "IMPORTED" : isDiagnosticCaptureMode(measurementSession?.captureMode) ? "DIAGNOSTIC SESSION" : "MEASUREMENT READY"}</span>
           </div>
           <div className="header-actions">
             <input ref={sourceDirectoryInput} hidden type="file" multiple accept=".dart,text/x-dart" onChange={importSourceFiles} />
@@ -1141,20 +1670,19 @@ export default function Home() {
                 <option value={8.33}>120Hz · 8.33ms</option>
               </select>
             </label>
-            <button className={`button ${diagnostics ? "warning" : ""}`} onClick={toggleDiagnostics}>
-              <Icon>◎</Icon>{diagnostics ? "진단 종료" : "진단 시작"}
-            </button>
-            <button className="icon-button" onClick={() => setPaused((value) => !value)} aria-label={paused ? "재개" : "일시정지"}>{paused ? "▶" : "Ⅱ"}</button>
+            <button className="icon-button" onClick={() => setPaused((value) => !value)} disabled={measurementStatus === "recording"} aria-label={paused ? "재개" : "일시정지"}>{paused ? "▶" : "Ⅱ"}</button>
             <button className="theme-button" onClick={() => setTheme((current) => current === "light" ? "dark" : "light")} aria-label={`${theme === "light" ? "다크" : "라이트"} 모드로 전환`}>
               <span aria-hidden="true">{theme === "light" ? "☾" : "☀"}</span>{theme === "light" ? "다크" : "라이트"}
             </button>
           </div>
         </header>
 
-        {diagnostics && (
+        {(diagnostics || isDiagnosticCaptureMode(measurementSession?.captureMode)) && (
           <div className="diagnostic-banner">
             <span>!</span>
-            Widget build · Layout · Paint tracing 활성화 중 — 이 세션 수치는 최종 성능 판정에 사용하지 마세요.
+            {diagnostics
+              ? `${captureModeLabel(captureMode)} tracing 활성화 중 — 이 세션 수치는 최종 성능 판정에 사용하지 마세요.`
+              : `현재 표시된 ${captureModeLabel(measurementSession?.captureMode)} 세션은 추적 오버헤드를 포함합니다. 최종 성능 수치는 실성능 측정 모드로 다시 확인하세요.`}
           </div>
         )}
 
@@ -1168,10 +1696,11 @@ export default function Home() {
             <div className="session-actions">
               <input ref={fileInput} hidden type="file" accept="application/json,.json" onChange={importSession} />
               <button className="button" onClick={() => fileInput.current?.click()}><Icon>↥</Icon>Import</button>
-              <button className="button" onClick={saveBaseline} disabled={!frames.length}><Icon>◇</Icon>{baselineSession ? "기준선 교체" : "기준선 저장"}</button>
-              <button className="button" onClick={() => setShowComparison(true)} disabled={!baselineSession || !frames.length}><Icon>⇄</Icon>비교 보기</button>
-              <button className="button" onClick={clearFrames}><Icon>×</Icon>Clear</button>
-              <button className="button primary" onClick={exportSession}><Icon>↓</Icon>Export JSON</button>
+              <button className="button" onClick={saveBaseline} disabled={!frames.length || isDiagnosticCaptureMode(measurementSession?.captureMode)}><Icon>◇</Icon>{baselineSession ? "기준선 교체" : "기준선 저장"}</button>
+              <button className="button" onClick={() => setShowComparison(true)} disabled={!baselineSession || !frames.length || isDiagnosticCaptureMode(measurementSession?.captureMode)}><Icon>⇄</Icon>비교 보기</button>
+              <button className="button" onClick={copySessionAnalysis} disabled={!frames.length || measurementBusy}><Icon>⧉</Icon>세션 분석 복사</button>
+              <button className="button" onClick={clearFrames} disabled={!frames.length || measurementBusy} aria-label={`누적된 ${frames.length}개 프레임 모두 비우기`}><Icon>×</Icon>전체 비우기</button>
+              <button className="button primary" onClick={exportSession} disabled={measurementBusy}><Icon>↓</Icon>Export JSON</button>
             </div>
           </section>
 
@@ -1195,13 +1724,39 @@ export default function Home() {
                   autoComplete="off"
                 />
                 {connectionStatus === "listening" ? (
-                  <button type="button" className="button disconnect" onClick={disconnectVmService}>연결 해제</button>
+                  <button type="button" className="button disconnect" onClick={disconnectVmService} disabled={measurementBusy}>연결 해제</button>
                 ) : (
-                  <button type="submit" className="button primary" disabled={connectionStatus === "connecting"}>{connectionStatus === "connecting" ? "연결 중…" : "연결하고 분석 시작"}</button>
+                  <button type="submit" className="button primary" disabled={connectionStatus === "connecting"}>{connectionStatus === "connecting" ? "연결 중…" : "연결"}</button>
                 )}
               </div>
               {connectionError && <p className="connection-error" role="alert">{connectionError}</p>}
             </form>
+          </section>
+
+          <section className={`measurement-card ${measurementStatus}`} aria-label="수동 성능 측정">
+            <div className="connect-copy">
+              <span className="step-number">2</span>
+              <div>
+                <h2>문제 구간 수동 녹화</h2>
+                <p>시작 전 프레임은 제외됩니다. 녹화를 시작하고 문제 동작만 재현한 뒤 종료하세요.</p>
+              </div>
+            </div>
+            <MeasurementControls
+              connectionStatus={connectionStatus}
+              status={measurementStatus}
+              scenario={measurementScenario}
+              captureMode={captureMode}
+              frameCount={frames.length}
+              elapsedMs={recordingElapsedMs}
+              onScenarioChange={setMeasurementScenario}
+              onCaptureModeChange={setCaptureMode}
+              onStart={startMeasurement}
+              onStop={stopMeasurement}
+            />
+            <div className={`timeline-capture-status ${timelineTruncated ? "warning" : ""}`}>
+              Timeline {timelineEventCount.toLocaleString()} events · 상세 JANK {measurementSession?.detailedJankCount ?? 0}/{stats.jankCount}
+              {timelineTruncated && " · 저장 한도 초과"}
+            </div>
           </section>
 
           <section className="metric-grid" aria-label="세션 핵심 지표">
@@ -1272,10 +1827,10 @@ export default function Home() {
             </div>
 
           </section>
-          <footer className="footer-note"><span><i /> 로컬 세션 · VM Service 인증 토큰은 저장하거나 export하지 않습니다.</span><span>{connectionStatus === "listening" ? "Flutter.Frame 수집 중" : "마지막 세션 표시 중"} · {frames.length}/1000 frames buffered</span></footer>
+          <footer className="footer-note"><span><i /> 로컬 세션 · VM Service 인증 토큰은 저장하거나 export하지 않습니다.</span><span>{measurementStatus === "recording" ? "수동 녹화 중" : measurementStatus === "processing" ? "Timeline · CPU 분석 정리 중" : "마지막 녹화 세션 표시 중"} · {frames.length}/{MAX_SESSION_FRAMES} frames buffered</span></footer>
         </div>
       </section>
-      {modalFrame && showFrameModal && <FrameAnalysisModal frame={modalFrame} budget={budget} diagnostics={diagnostics} metadata={vmMetadata} sourceFiles={sourceFiles} onToggleDiagnostics={toggleDiagnostics} onOpenSourcePicker={openSourcePicker} onClose={() => setShowFrameModal(false)} />}
+      {modalFrame && showFrameModal && <FrameAnalysisModal frame={modalFrame} budget={budget} diagnostics={diagnostics || isDiagnosticCaptureMode(measurementSession?.captureMode) && measurementStatus === "completed"} metadata={vmMetadata} sourceFiles={sourceFiles} onOpenSourcePicker={openSourcePicker} onClose={() => setShowFrameModal(false)} />}
       {baselineSession && showComparison && <SessionComparisonModal baseline={baselineSession} currentFrames={frames} onClose={() => setShowComparison(false)} />}
       {toast && <div className="toast" role="status">{toast}</div>}
     </main>
